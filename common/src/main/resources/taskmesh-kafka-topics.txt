@@ -1,0 +1,6 @@
+taskmesh.jobs.v1
+taskmesh.schedules.v1
+taskmesh.executions.v1
+taskmesh.assignments.v1
+taskmesh.workers.v1
+taskmesh.worker-results.v1
