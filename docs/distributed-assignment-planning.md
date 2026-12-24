@@ -290,3 +290,39 @@ No database migration was introduced in Phase 10.4.
 
 Distributed production execution is not activated
 by Phase 10.4.
+
+## Phase 10.5 Integration Update
+
+The planning architecture documented above represents
+the Phase 10.4 implementation baseline.
+
+Phase 10.5 integrates advisory assignment planning with
+transactional assignment dispatch and durable ownership
+authorization.
+
+Execution discovery now additionally excludes executions
+with outstanding OPEN assignment intents and unresolved
+REVOKED leases.
+
+An expired OPEN assignment intent continues blocking
+rediscovery until explicitly closed.
+
+Assignment dispatch atomically persists a canonical
+assignment outbox event and its corresponding durable
+assignment intent.
+
+Execution claiming requires an exact OPEN and unexpired
+intent, which is finalized as CLAIMED in the same
+transaction as execution ownership.
+
+Execution grants and worker result receipts require
+the corresponding durable assignment authorization.
+
+Planning itself remains advisory and does not establish
+execution ownership or directly reserve worker capacity.
+
+For the updated transaction contract, see
+[Transactional Assignment Dispatch](transactional-assignment-dispatch.md).
+
+Production distributed execution activation and automated
+recovery remain subsequent development stages.

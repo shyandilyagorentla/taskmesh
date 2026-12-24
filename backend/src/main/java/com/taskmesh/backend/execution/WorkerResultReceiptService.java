@@ -2,6 +2,7 @@ package com.taskmesh.backend.execution;
 
 import com.taskmesh.common.execution.WorkerExecutionResult;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -65,10 +66,15 @@ public class WorkerResultReceiptService {
 
     private final ExecutionResultValidator resultValidator;
 
+    private final boolean distributedExecutionEnabled;
+
     public WorkerResultReceiptService(
             JdbcTemplate jdbc,
             JsonMapper jsonMapper,
-            ExecutionResultValidator resultValidator
+            ExecutionResultValidator resultValidator,
+
+            @Value("${taskmesh.execution.distributed.enabled:false}")
+            boolean distributedExecutionEnabled
     ) {
 
         this.jdbc = jdbc;
@@ -76,6 +82,9 @@ public class WorkerResultReceiptService {
         this.jsonMapper = jsonMapper;
 
         this.resultValidator = resultValidator;
+
+        this.distributedExecutionEnabled =
+                distributedExecutionEnabled;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -333,7 +342,7 @@ public class WorkerResultReceiptService {
         var rows = jdbc.queryForList(
                 """
                 SELECT id
-                FROM execution_attempts
+                FROM execution_attempts a
                 WHERE id = ?
                   AND execution_id = ?
                   AND worker_id = ?
@@ -342,7 +351,47 @@ public class WorkerResultReceiptService {
                   AND attempt_number = ?
                   AND started_at = ?
                   AND status = 'RUNNING'
-                FOR UPDATE
+
+                  AND (
+                      (
+                          a.assignment_event_id = ?
+
+                          AND EXISTS (
+                              SELECT 1
+
+                              FROM execution_assignment_intents i
+
+                              JOIN job_executions e
+                                ON e.id = i.execution_row_id
+
+                              WHERE i.event_id =
+                                    a.assignment_event_id
+
+                                AND i.execution_row_id =
+                                    a.execution_id
+
+                                AND i.worker_registry_id =
+                                    a.worker_id
+
+                                AND i.worker_instance_id =
+                                    a.worker_instance_id
+
+                                AND i.job_type = e.job_type
+
+                                AND i.expected_execution_version =
+                                    e.version - 1
+
+                                AND i.status = 'CLAIMED'
+                          )
+                      )
+                      OR
+                      (
+                          a.assignment_event_id IS NULL
+                          AND NOT ?
+                      )
+                  )
+
+                FOR UPDATE OF a
                 """,
                 Long.class,
                 report.attemptId(),
@@ -351,7 +400,11 @@ public class WorkerResultReceiptService {
                 report.workerInstanceId(),
                 report.fencingToken(),
                 report.attemptNumber(),
-                startedAt
+                startedAt,
+
+                report.assignmentEventId(),
+
+                distributedExecutionEnabled
         );
 
         if (rows.size() != 1) {

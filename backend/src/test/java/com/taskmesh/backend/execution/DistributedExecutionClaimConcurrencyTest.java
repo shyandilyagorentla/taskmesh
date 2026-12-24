@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -89,6 +90,9 @@ class DistributedExecutionClaimConcurrencyTest {
 
     @Autowired
     private DistributedExecutionClaimService claims;
+
+    @Autowired
+    private DistributedAssignmentDispatchService dispatcher;
 
     @Autowired
     private DistributedExecutionGrantService grants;
@@ -300,6 +304,16 @@ class DistributedExecutionClaimConcurrencyTest {
                         for (UUID assignment : assignments) {
 
                             jdbc.update(
+                                    "DELETE FROM execution_assignment_intents WHERE event_id = ?",
+                                    assignment
+                            );
+
+                            jdbc.update(
+                                    "DELETE FROM outbox_events WHERE event_id = ?",
+                                    assignment
+                            );
+
+                            jdbc.update(
                                     """
                                     DELETE FROM worker_assignment_inbox
                                     WHERE event_id = ?
@@ -310,6 +324,24 @@ class DistributedExecutionClaimConcurrencyTest {
 
                         for (ExecutionFixture execution
                                 : executions) {
+
+                            jdbc.update(
+                                    """
+                                    DELETE FROM execution_assignment_intents
+                                    WHERE execution_row_id = ?
+                                    """,
+                                    execution.id()
+                            );
+
+                            jdbc.update(
+                                    """
+                                    DELETE FROM outbox_events
+                                    WHERE aggregate_id::text = ?
+                                      AND event_type =
+                                          'EXECUTION_ASSIGNMENT_REQUESTED'
+                                    """,
+                                    execution.executionId().toString()
+                            );
 
                             jdbc.update(
                                     """
@@ -472,7 +504,8 @@ class DistributedExecutionClaimConcurrencyTest {
         ClaimRequest second =
                 createAssignment(
                         secondWorker,
-                        execution
+                        execution,
+                        false
                 );
 
         RaceResult result = race(
@@ -600,6 +633,15 @@ class DistributedExecutionClaimConcurrencyTest {
 
         // These checks run outside the rolled-back
         // ownership transaction.
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        request.assignmentEventId()
+                )
+        );
         assertUnclaimed(
                 execution,
                 0L,
@@ -763,6 +805,15 @@ class DistributedExecutionClaimConcurrencyTest {
         // The earlier committed fixture remains.
         // Every mutation made by the failed claim
         // must have been reverted.
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        request.assignmentEventId()
+                )
+        );
         assertUnclaimed(
                 execution,
                 1L,
@@ -816,6 +867,19 @@ class DistributedExecutionClaimConcurrencyTest {
             boolean rollbackFirst
     ) throws Exception {
 
+        return raceOperations(
+                () -> claims.claim(first).isPresent(),
+                () -> claims.claim(second).isPresent(),
+                rollbackFirst
+        );
+    }
+
+    private RaceResult raceOperations(
+            BooleanSupplier first,
+            BooleanSupplier second,
+            boolean rollbackFirst
+    ) throws Exception {
+
         var pool = Executors.newFixedThreadPool(2);
 
         var firstPid =
@@ -838,8 +902,7 @@ class DistributedExecutionClaimConcurrencyTest {
                                 int pid = backendPid();
 
                                 boolean accepted =
-                                        claims.claim(first)
-                                                .isPresent();
+                                        first.getAsBoolean();
 
                                 assertTrue(accepted);
 
@@ -875,8 +938,7 @@ class DistributedExecutionClaimConcurrencyTest {
                                         backendPid()
                                 );
 
-                                return claims.claim(second)
-                                        .isPresent();
+                                return second.getAsBoolean();
                             }
                     )
             );
@@ -937,6 +999,730 @@ class DistributedExecutionClaimConcurrencyTest {
                     "Claim test threads did not terminate"
             );
         }
+    }
+
+
+    @Test
+    void shouldCommitDispatchVisibleToIndependentTransaction() {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = dispatchRequestFor(
+                worker,
+                execution
+        );
+
+        var result = dispatcher.dispatch(
+                request
+        ).orElseThrow();
+
+        // A separate transaction must observe both
+        // committed records and no execution ownership.
+
+        transactions.executeWithoutResult(status -> {
+
+            configureTimeouts();
+
+            assertDispatchPair(
+                    worker,
+                    execution
+            );
+
+            assertEquals(
+                    result.event().eventId(),
+
+                    jdbc.queryForObject(
+                            """
+                            SELECT event_id
+                            FROM execution_assignment_intents
+                            WHERE execution_row_id = ?
+                              AND status = 'OPEN'
+                            """,
+
+                            UUID.class,
+                            execution.id()
+                    )
+            );
+
+            assertUnclaimed(
+                    execution,
+                    0L,
+                    0
+            );
+
+            assertEquals(0, activeJobs(worker));
+
+            assertEquals(0L, workerVersion(worker));
+        });
+    }
+
+    @Test
+    void shouldPreventConcurrentDuplicateDispatchForSameExecution()
+            throws Exception {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = dispatchRequestFor(
+                worker,
+                execution
+        );
+
+        var result = raceOperations(
+                () -> dispatcher.dispatch(request)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(request)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertFalse(result.secondAccepted());
+
+        assertDispatchPair(
+                worker,
+                execution
+        );
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+
+        assertEquals(0, activeJobs(worker));
+    }
+
+    @Test
+    void shouldPreventCompetingWorkersFromDispatchingSameExecution()
+            throws Exception {
+
+        var firstWorker = createWorker();
+
+        var secondWorker = createWorker();
+
+        var execution = createExecution();
+
+        var first = dispatchRequestFor(
+                firstWorker,
+                execution
+        );
+
+        var second = dispatchRequestFor(
+                secondWorker,
+                execution
+        );
+
+        var result = raceOperations(
+                () -> dispatcher.dispatch(first)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(second)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertFalse(result.secondAccepted());
+
+        assertDispatchPair(
+                firstWorker,
+                execution
+        );
+
+        assertEquals(
+                0L,
+                openDispatchCount(secondWorker)
+        );
+
+        assertEquals(0, activeJobs(firstWorker));
+
+        assertEquals(0, activeJobs(secondWorker));
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+    }
+
+    @Test
+    void shouldPreventConcurrentDispatchFromExceedingWorkerAllowance()
+            throws Exception {
+
+        // The fixture worker has a maximum
+        // concurrency of exactly one.
+
+        var worker = createWorker();
+
+        var firstExecution = createExecution();
+
+        var secondExecution = createExecution();
+
+        var first = dispatchRequestFor(
+                worker,
+                firstExecution
+        );
+
+        var second = dispatchRequestFor(
+                worker,
+                secondExecution
+        );
+
+        var result = raceOperations(
+                () -> dispatcher.dispatch(first)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(second)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertFalse(result.secondAccepted());
+
+        assertDispatchPair(
+                worker,
+                firstExecution
+        );
+
+        assertNoDispatch(
+                secondExecution
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(worker)
+        );
+
+        // Assignment admission control must
+        // not increment active execution capacity.
+
+        assertEquals(0, activeJobs(worker));
+
+        assertEquals(0L, workerVersion(worker));
+    }
+
+    @Test
+    void shouldAllowIndependentExecutionsForDifferentWorkers()
+            throws Exception {
+
+        var firstWorker = createWorker();
+
+        var secondWorker = createWorker();
+
+        // Both executions share the same parent job.
+        // PostgreSQL serializes their parent-job locks,
+        // but both assignments remain valid.
+
+        var firstExecution = createExecution();
+
+        var secondExecution = createExecution();
+
+        var first = dispatchRequestFor(
+                firstWorker,
+                firstExecution
+        );
+
+        var second = dispatchRequestFor(
+                secondWorker,
+                secondExecution
+        );
+
+        var result = raceOperations(
+                () -> dispatcher.dispatch(first)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(second)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertTrue(result.secondAccepted());
+
+        assertDispatchPair(
+                firstWorker,
+                firstExecution
+        );
+
+        assertDispatchPair(
+                secondWorker,
+                secondExecution
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(firstWorker)
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(secondWorker)
+        );
+
+        assertEquals(0, activeJobs(firstWorker));
+
+        assertEquals(0, activeJobs(secondWorker));
+    }
+
+    @Test
+    void shouldHideUncommittedDispatchAndRollbackBothRecords() {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = dispatchRequestFor(
+                worker,
+                execution
+        );
+
+        transactions.executeWithoutResult(status -> {
+
+            configureTimeouts();
+
+            var result = dispatcher.dispatch(
+                    request
+            ).orElseThrow();
+
+            // The writing transaction sees its records.
+
+            assertDispatchPair(
+                    worker,
+                    execution
+            );
+
+            // A nested REQUIRES_NEW transaction uses
+            // another connection and must not observe
+            // the uncommitted assignment.
+
+            transactions.executeWithoutResult(
+                    independent -> {
+
+                        configureTimeouts();
+
+                        assertNoDispatch(
+                                execution
+                        );
+                    }
+            );
+
+            status.setRollbackOnly();
+        });
+
+        // Neither record may survive rollback.
+
+        assertNoDispatch(
+                execution
+        );
+
+        assertEquals(
+                0L,
+                openDispatchCount(worker)
+        );
+
+        assertEquals(0, activeJobs(worker));
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+
+        // A fresh dispatch must remain possible.
+
+        assertTrue(
+                dispatcher.dispatch(request)
+                        .isPresent()
+        );
+
+        assertDispatchPair(
+                worker,
+                execution
+        );
+    }
+
+    @Test
+    void shouldPermitCompetingDispatchAfterFirstTransactionRollsBack()
+            throws Exception {
+
+        var firstWorker = createWorker();
+
+        var secondWorker = createWorker();
+
+        var execution = createExecution();
+
+        var first = dispatchRequestFor(
+                firstWorker,
+                execution
+        );
+
+        var second = dispatchRequestFor(
+                secondWorker,
+                execution
+        );
+
+        var result = raceOperations(
+                () -> dispatcher.dispatch(first)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(second)
+                        .isPresent(),
+
+                true
+        );
+
+        // The first operation succeeded inside its
+        // transaction, but the transaction rolled back.
+
+        assertTrue(result.firstAccepted());
+
+        // The waiting transaction must revalidate
+        // eligibility and establish the only
+        // committed assignment.
+
+        assertTrue(result.secondAccepted());
+
+        assertDispatchPair(
+                secondWorker,
+                execution
+        );
+
+        assertEquals(
+                0L,
+                openDispatchCount(firstWorker)
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(secondWorker)
+        );
+
+        assertEquals(0, activeJobs(firstWorker));
+
+        assertEquals(0, activeJobs(secondWorker));
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+    }
+
+    @Test
+    void shouldRollbackOutboxWhenAssignmentIntentInsertionFails() {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = dispatchRequestFor(
+                worker,
+                execution
+        );
+
+        final String constraint =
+                "test_dispatch_reject_intent";
+
+        /*
+         * Inject a real PostgreSQL failure at the
+         * second persistence operation.
+         *
+         * The dispatcher writes the outbox first.
+         * The following test-only constraint rejects
+         * the corresponding intent insertion.
+         *
+         * PostgreSQL transactional DDL ensures that
+         * the temporary constraint is also rolled back.
+         */
+
+        var failure = assertThrows(
+                DataIntegrityViolationException.class,
+
+                () -> transactions.executeWithoutResult(
+                        status -> {
+
+                            configureTimeouts();
+
+                            assertEquals(
+                                    "taskmesh_test",
+
+                                    jdbc.queryForObject(
+                                            "SELECT current_database()",
+                                            String.class
+                                    )
+                            );
+
+                            jdbc.execute(
+                                    """
+                                    ALTER TABLE execution_assignment_intents
+                                    ADD CONSTRAINT test_dispatch_reject_intent
+                                    CHECK (execution_row_id <> %d)
+                                    NOT VALID
+                                    """.formatted(
+                                            execution.id()
+                                    )
+                            );
+
+                            dispatcher.dispatch(
+                                    request
+                            );
+                        }
+                )
+        );
+
+        assertNotNull(
+                failure.getMostSpecificCause()
+                        .getMessage()
+        );
+
+        assertTrue(
+                failure.getMostSpecificCause()
+                        .getMessage()
+                        .contains(constraint)
+        );
+
+        // The outbox insert preceded the failed
+        // intent insert. Neither may survive.
+
+        assertNoDispatch(execution);
+
+        assertEquals(
+                0L,
+                openDispatchCount(worker)
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+                        FROM pg_constraint
+                        WHERE conrelid =
+                            'execution_assignment_intents'::regclass
+                          AND conname = ?
+                        """,
+
+                        Long.class,
+                        constraint
+                )
+        );
+
+        assertEquals(0, activeJobs(worker));
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+
+        // Verify recovery after the actual
+        // database constraint failure.
+
+        assertTrue(
+                dispatcher.dispatch(request)
+                        .isPresent()
+        );
+
+        assertDispatchPair(
+                worker,
+                execution
+        );
+    }
+
+    private DistributedDispatchEligibilityService.DispatchRequest
+    dispatchRequestFor(
+            WorkerFixture worker,
+            ExecutionFixture execution
+    ) {
+
+        return new DistributedDispatchEligibilityService.DispatchRequest(
+                execution.id(),
+                execution.executionId(),
+                jobId,
+                JobType.SIMULATION,
+                0L,
+                worker.workerId(),
+                worker.instanceId()
+        );
+    }
+
+    private void assertDispatchPair(
+            WorkerFixture worker,
+            ExecutionFixture execution
+    ) {
+
+        assertEquals(
+                1L,
+                dispatchIntentCount(execution)
+        );
+
+        assertEquals(
+                1L,
+                dispatchOutboxCount(execution)
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_assignment_intents i
+
+                        JOIN outbox_events o
+                            ON o.event_id = i.event_id
+
+                        JOIN job_executions e
+                            ON e.id = i.execution_row_id
+
+                        JOIN workers w
+                            ON w.id = i.worker_registry_id
+
+                        WHERE i.execution_row_id = ?
+                          AND i.worker_registry_id = ?
+                          AND i.worker_instance_id = ?
+
+                          AND i.status = 'OPEN'
+
+                          AND i.expected_execution_version =
+                              e.version
+
+                          AND i.job_type = e.job_type
+
+                          AND o.event_type =
+                              'EXECUTION_ASSIGNMENT_REQUESTED'
+
+                          AND o.status = 'PENDING'
+
+                          AND o.aggregate_id::text =
+                              e.execution_id::text
+
+                          AND o.correlation_id = i.event_id
+
+                          AND o.partition_key =
+                              e.execution_id::text
+
+                          AND o.topic =
+                              'taskmesh.assignments.v1'
+
+                          AND o.payload ->> 'workerId' =
+                              w.worker_id
+
+                          AND o.payload ->> 'workerInstanceId' =
+                              i.worker_instance_id::text
+
+                          AND o.payload ->> 'executionId' =
+                              e.execution_id::text
+
+                          AND o.payload ->> 'jobId' =
+                              e.job_id::text
+
+                          AND o.payload ->> 'jobType' =
+                              e.job_type
+
+                          AND o.payload ->>
+                              'expectedExecutionVersion' =
+                              i.expected_execution_version::text
+                        """,
+
+                        Long.class,
+
+                        execution.id(),
+                        worker.id(),
+                        worker.instanceId()
+                )
+        );
+
+        assertUnclaimed(
+                execution,
+                0L,
+                0
+        );
+    }
+
+    private long dispatchIntentCount(
+            ExecutionFixture execution
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT count(*)
+                FROM execution_assignment_intents
+                WHERE execution_row_id = ?
+                """,
+
+                Long.class,
+                execution.id()
+        );
+    }
+
+    private long dispatchOutboxCount(
+            ExecutionFixture execution
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT count(*)
+                FROM outbox_events
+                WHERE aggregate_type = 'EXECUTION'
+                  AND aggregate_id::text = ?
+                  AND event_type =
+                      'EXECUTION_ASSIGNMENT_REQUESTED'
+                """,
+
+                Long.class,
+                execution.executionId().toString()
+        );
+    }
+
+    private long openDispatchCount(
+            WorkerFixture worker
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT count(*)
+                FROM execution_assignment_intents
+                WHERE worker_registry_id = ?
+                  AND worker_instance_id = ?
+                  AND status = 'OPEN'
+                """,
+
+                Long.class,
+                worker.id(),
+                worker.instanceId()
+        );
+    }
+
+    private void assertNoDispatch(
+            ExecutionFixture execution
+    ) {
+
+        assertEquals(
+                0L,
+                dispatchIntentCount(execution)
+        );
+
+        assertEquals(
+                0L,
+                dispatchOutboxCount(execution)
+        );
     }
 
     private void configureTimeouts() {
@@ -1168,6 +1954,19 @@ class DistributedExecutionClaimConcurrencyTest {
             ExecutionFixture execution
     ) {
 
+        return createAssignment(
+                worker,
+                execution,
+                true
+        );
+    }
+
+    private ClaimRequest createAssignment(
+            WorkerFixture worker,
+            ExecutionFixture execution,
+            boolean authorized
+    ) {
+
         UUID eventId =
                 UUID.randomUUID();
 
@@ -1214,6 +2013,14 @@ class DistributedExecutionClaimConcurrencyTest {
 
         assignments.add(eventId);
 
+        if (authorized) {
+
+            AssignmentIntentTestFixtures.authorizeReceipt(
+                    jdbc,
+                    eventId
+            );
+        }
+
         return new ClaimRequest(
                 eventId,
                 worker.workerId(),
@@ -1226,6 +2033,15 @@ class DistributedExecutionClaimConcurrencyTest {
             ExecutionFixture execution,
             ClaimRequest request
     ) {
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        request.assignmentEventId()
+                )
+        );
 
         assertEquals(
                 1L,

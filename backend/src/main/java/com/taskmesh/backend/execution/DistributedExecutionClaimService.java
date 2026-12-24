@@ -53,8 +53,8 @@ import java.util.UUID;
  *
  * Global lock order:
  *
- * worker -> parent job -> execution -> attempt
- * -> lease -> assignment.
+ * worker -> parent job -> execution -> assignment intent
+ * -> attempt -> lease -> assignment receipt.
  *
  * All durable ownership mutations participate in the
  * same transaction.
@@ -76,6 +76,9 @@ public class DistributedExecutionClaimService {
 
     private final DistributedClaimEligibilityService eligibility;
 
+    private final DistributedAssignmentIntentAuthorizationService
+            intentAuthorization;
+
     private final LiveWorkerCapacityReservationService capacity;
 
     private final DistributedExecutionAttemptService attempts;
@@ -94,6 +97,7 @@ public class DistributedExecutionClaimService {
 
     public DistributedExecutionClaimService(
             DistributedClaimEligibilityService eligibility,
+            DistributedAssignmentIntentAuthorizationService intentAuthorization,
             LiveWorkerCapacityReservationService capacity,
             DistributedExecutionAttemptService attempts,
             DistributedExecutionLeaseService leases,
@@ -105,6 +109,9 @@ public class DistributedExecutionClaimService {
     ) {
 
         this.eligibility = eligibility;
+        this.intentAuthorization = Objects.requireNonNull(
+                intentAuthorization
+        );
         this.capacity = capacity;
         this.attempts = attempts;
         this.leases = leases;
@@ -146,6 +153,24 @@ public class DistributedExecutionClaimService {
 
         EligibleExecution eligible =
                 candidate.orElseThrow();
+
+        var intentIdentity =
+                new DistributedAssignmentIntentAuthorizationService.Identity(
+                        eligible.assignmentEventId(),
+                        eligible.executionRowId(),
+                        eligible.workerRegistryId(),
+                        eligible.workerInstanceId(),
+                        eligible.jobType(),
+                        eligible.executionVersion()
+                );
+
+        // The worker, job and execution locks are
+        // already held. Acquire the intent lock before
+        // performing any durable ownership mutation.
+        if (!intentAuthorization.lockOpen(intentIdentity)) {
+
+            return Optional.empty();
+        }
 
         // Revalidates current Redis presence while
         // the previously acquired worker lock is held.
@@ -249,6 +274,13 @@ public class DistributedExecutionClaimService {
                 attempt,
                 lease
         );
+
+        // Finalize the exact intent in the same
+        // transaction as all ownership mutations.
+        //
+        // If its deadline elapsed during the claim,
+        // finalization fails and everything rolls back.
+        intentAuthorization.markClaimed(intentIdentity);
 
         return Optional.of(
                 new CommittedClaim(

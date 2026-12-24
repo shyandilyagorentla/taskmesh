@@ -115,6 +115,17 @@ public class DistributedExecutionGrantService {
                 JOIN workers w
                     ON w.id = a.worker_id
 
+                JOIN execution_assignment_intents i
+                    ON i.event_id = s.event_id
+                   AND i.execution_row_id = e.id
+                   AND i.worker_registry_id = a.worker_id
+                   AND i.worker_instance_id =
+                       a.worker_instance_id
+                   AND i.job_type = e.job_type
+                   AND i.expected_execution_version =
+                       s.expected_execution_version
+                   AND i.status = 'CLAIMED'
+
                 JOIN execution_leases l
                     ON l.execution_id = e.id
                    AND l.attempt_id = a.id

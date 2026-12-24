@@ -83,6 +83,34 @@ class DistributedExecutionClaimServiceTest {
     private DistributedExecutionGrantService grants;
 
     @Autowired
+    private DistributedExecutionDiscoveryService discovery;
+
+    @Autowired
+    private DistributedAssignmentPlanningService planner;
+
+    @Autowired
+    private DistributedAssignmentDispatchService dispatcher;
+
+    @Autowired
+    private DistributedDispatchEligibilityService dispatchEligibility;
+
+    @Autowired
+    private DistributedAssignmentEventFactory assignmentEvents;
+
+    @Autowired
+    private com.taskmesh.backend.assignment.AssignmentReceiptService
+            assignmentReceipts;
+
+    @Autowired
+    private WorkerResultReceiptService resultReceipts;
+
+    @Autowired
+    private ExecutionResultValidator resultValidator;
+
+    @Autowired
+    private tools.jackson.databind.json.JsonMapper resultJsonMapper;
+
+    @Autowired
     private JdbcTemplate jdbc;
 
     @Autowired
@@ -801,6 +829,1528 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    @Test
+    void shouldRejectClaimWithoutAssignmentIntent() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        UUID event = fixture.request().assignmentEventId();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldRejectClaimForExpiredOpenIntent() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        UUID event = fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectClaimForObsoleteAssignmentIntent() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        UUID event = fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.obsolete(
+                jdbc,
+                event
+        );
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        assertEquals(
+                "OBSOLETE",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectClaimForMismatchedIntentIncarnation() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        UUID event = fixture.request().assignmentEventId();
+
+        jdbc.update(
+                """
+                UPDATE execution_assignment_intents
+                SET worker_instance_id = ?
+                WHERE event_id = ?
+                """,
+
+                UUID.randomUUID(),
+
+                event
+        );
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectSupersededReceiptAndClaimAuthorizedReplacement() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        UUID previous = fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.obsolete(
+                jdbc,
+                previous
+        );
+
+        UUID replacement = UUID.randomUUID();
+
+        insertAssignment(
+                fixture,
+                replacement,
+                1L
+        );
+
+        AssignmentIntentTestFixtures.authorizeReceipt(
+                jdbc,
+                replacement
+        );
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        var replacementRequest = new ClaimRequest(
+                replacement,
+                fixture.request().workerId(),
+                fixture.request().workerInstanceId()
+        );
+
+        var claim = claims.claim(
+                replacementRequest
+        ).orElseThrow();
+
+        assertEquals(
+                replacement,
+                claim.execution().assignmentEventId()
+        );
+
+        assertEquals(
+                replacement,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT assignment_event_id
+                        FROM execution_attempts
+                        WHERE execution_id = ?
+                        """,
+
+                        UUID.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                "OBSOLETE",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        previous
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        replacement
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        replacementRequest
+                ).isPresent()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+        assertEquals(1L, countAttempts(fixture));
+        assertEquals(1L, countLeases(fixture));
+        assertEquals(1L, countAudits(fixture));
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+    @Test
+    void shouldRejectGrantWithoutClaimedAssignmentIntent() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        // Simulate inconsistent durable ownership state.
+        // The grant must fail closed.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET status = 'OPEN',
+                            closed_at = NULL,
+                            close_reason = NULL
+
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertGrantRejected(fixture);
+    }
+
+    @Test
+    void shouldRejectGrantForMismatchedClaimedIntentVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET expected_execution_version =
+                            expected_execution_version + 1
+
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertGrantRejected(fixture);
+    }
+
+
+    @Test
+    void shouldReceiveResultWithExactClaimedAssignmentBinding() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                1L,
+                bindingResultCount(report.attemptId())
+        );
+
+        assertEquals(
+                fixture.request().assignmentEventId(),
+
+                jdbc.queryForObject(
+                        """
+                        SELECT assignment_event_id
+                        FROM worker_result_inbox
+                        WHERE report_id = ?
+                        """,
+
+                        UUID.class,
+
+                        report.reportId()
+                )
+        );
+
+        // Repeating exactly the same report must
+        // remain idempotent.
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                1L,
+                bindingResultCount(report.attemptId())
+        );
+
+        // Durable receipt does not yet apply
+        // the execution outcome or release capacity.
+
+        assertEquals(
+                "RUNNING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        report.assignmentEventId()
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectResultReferencingCompetingAssignmentReceipt() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var valid = bindingTestReport(fixture);
+
+        UUID competing = UUID.randomUUID();
+
+        // All execution and worker metadata matches.
+        // Only the assignment event identity differs.
+
+        insertAssignment(
+                fixture,
+                competing,
+                1L
+        );
+
+        var incorrect = withResultAssignment(
+                valid,
+                competing
+        );
+
+        assertResultBindingRejected(
+                resultReceipts,
+                incorrect
+        );
+
+        assertEquals(
+                fixture.request().assignmentEventId(),
+
+                jdbc.queryForObject(
+                        """
+                        SELECT assignment_event_id
+                        FROM execution_attempts
+                        WHERE id = ?
+                        """,
+
+                        UUID.class,
+
+                        valid.attemptId()
+                )
+        );
+
+        assertEquals(1, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldRejectUnboundAttemptInDistributedMode() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_attempts
+                        SET assignment_event_id = NULL
+                        WHERE id = ?
+                        """,
+
+                        report.attemptId()
+                )
+        );
+
+        assertResultBindingRejected(
+                resultReceipts,
+                report
+        );
+    }
+
+    @Test
+    void shouldRejectBoundResultWithoutDurableIntent() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+
+                        report.assignmentEventId()
+                )
+        );
+
+        assertResultBindingRejected(
+                resultReceipts,
+                report
+        );
+    }
+
+    @Test
+    void shouldRejectResultForIntentThatIsNotClaimed() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET status = 'OPEN',
+                            closed_at = NULL,
+                            close_reason = NULL
+
+                        WHERE event_id = ?
+                        """,
+
+                        report.assignmentEventId()
+                )
+        );
+
+        assertResultBindingRejected(
+                resultReceipts,
+                report
+        );
+    }
+
+    @Test
+    void shouldRejectResultForMismatchedIntentVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET expected_execution_version =
+                            expected_execution_version + 1
+
+                        WHERE event_id = ?
+                        """,
+
+                        report.assignmentEventId()
+                )
+        );
+
+        assertResultBindingRejected(
+                resultReceipts,
+                report
+        );
+    }
+
+    @Test
+    void shouldAcceptClaimedResultAfterAssignmentValidityElapsed() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        // The assignment deadline is relevant only
+        // until durable ownership is established.
+        //
+        // Simulate a historical assignment deadline
+        // without waiting for the original timeout.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET expires_at =
+                            closed_at + interval '1 microsecond'
+
+                        WHERE event_id = ?
+                          AND status = 'CLAIMED'
+                        """,
+
+                        report.assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                Boolean.TRUE,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT expires_at <= clock_timestamp()
+
+                        FROM execution_assignment_intents
+
+                        WHERE event_id = ?
+                        """,
+
+                        Boolean.class,
+
+                        report.assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                1L,
+                bindingResultCount(report.attemptId())
+        );
+    }
+
+    @Test
+    void shouldPreserveLegacyCompatibilityWithoutBypassingExistingBinding() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var valid = bindingTestReport(fixture);
+
+        UUID competing = UUID.randomUUID();
+
+        insertAssignment(
+                fixture,
+                competing,
+                1L
+        );
+
+        var incorrect = withResultAssignment(
+                valid,
+                competing
+        );
+
+        // This test already runs within a transaction.
+        // Construct the service with distributed mode
+        // disabled to verify its compatibility branch
+        // without changing the shared Spring context.
+
+        var legacyService = new WorkerResultReceiptService(
+                jdbc,
+                resultJsonMapper,
+                resultValidator,
+                false
+        );
+
+        // Disabling distributed mode must not
+        // bypass a binding that already exists.
+
+        assertResultBindingRejected(
+                legacyService,
+                incorrect
+        );
+
+        // Simulate a historical attempt that predates
+        // durable assignment intent authorization.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_attempts
+                        SET assignment_event_id = NULL
+                        WHERE id = ?
+                        """,
+
+                        valid.attemptId()
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+
+                        valid.assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                legacyService.receive(
+                        valid.workerId(),
+                        valid
+                )
+        );
+
+        assertEquals(
+                1L,
+                bindingResultCount(valid.attemptId())
+        );
+    }
+
+    private com.taskmesh.common.execution.WorkerExecutionResult
+    bindingTestReport(Fixture fixture) {
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var outcome =
+                com.taskmesh.common.execution.HandlerExecutionOutcome
+                        .failure(
+                                com.taskmesh.common.execution
+                                        .JobHandlerException.Code
+                                        .PERMANENT_FAILURE,
+
+                                "Controlled result binding test"
+                        );
+
+        return com.taskmesh.common.execution.WorkerExecutionResult
+                .fromGrant(
+                        UUID.randomUUID(),
+                        grant,
+                        grant.startedAt(),
+                        outcome
+                );
+    }
+
+    private com.taskmesh.common.execution.WorkerExecutionResult
+    withResultAssignment(
+
+            com.taskmesh.common.execution.WorkerExecutionResult
+                    report,
+
+            UUID assignmentEventId
+    ) {
+
+        return new com.taskmesh.common.execution.WorkerExecutionResult(
+                UUID.randomUUID(),
+                assignmentEventId,
+                report.executionId(),
+                report.jobId(),
+                report.attemptId(),
+                report.attemptNumber(),
+                report.workerId(),
+                report.workerInstanceId(),
+                report.fencingToken(),
+                report.executionVersion(),
+                report.startedAt(),
+                report.finishedAt(),
+                report.outcome()
+        );
+    }
+
+    private void assertResultBindingRejected(
+
+            WorkerResultReceiptService service,
+
+            com.taskmesh.common.execution.WorkerExecutionResult
+                    report
+    ) {
+
+        var failure = assertThrows(
+                WorkerResultReceiptService
+                        .OwnershipRejectedException.class,
+
+                () -> service.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                "Execution attempt ownership does not match",
+                failure.getMessage()
+        );
+
+        assertEquals(
+                0L,
+                bindingResultCount(report.attemptId())
+        );
+    }
+
+    private long bindingResultCount(long attemptId) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT count(*)
+                FROM worker_result_inbox
+                WHERE attempt_id = ?
+                """,
+
+                Long.class,
+
+                attemptId
+        );
+    }
+
+
+    @Test
+    void shouldDiscoverPlanDispatchReceiveClaimAndPersistResult() {
+
+        Fixture queued = freshDispatchFixture();
+
+        publish(queued, true);
+
+        assertTrue(isDiscoverable(queued));
+
+        var plan = planner.plan(
+                100,
+                100,
+                null
+        );
+
+        var decision = plan.decisions()
+                .stream()
+                .filter(d ->
+                        d.execution().executionRowId()
+                                == queued.executionRowId()
+                )
+                .findFirst()
+                .orElseThrow();
+
+        assertTrue(decision.planned());
+
+        var request =
+                DistributedDispatchEligibilityService
+                        .DispatchRequest.from(decision);
+
+        assertEquals(
+                queued.request().workerId(),
+                request.workerId()
+        );
+
+        var dispatched = dispatcher.dispatch(
+                request
+        ).orElseThrow();
+
+        var event = dispatched.event();
+
+        Fixture assigned = withAssignment(
+                queued,
+                event.eventId()
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event.eventId()
+                )
+        );
+
+        // Outstanding intent must prevent another
+        // discovery or dispatch of this execution.
+
+        assertFalse(isDiscoverable(queued));
+
+        assertTrue(
+                dispatcher.dispatch(request).isEmpty()
+        );
+
+        // Dispatch alone cannot establish ownership.
+        // A durable worker receipt is also required.
+
+        assertTrue(
+                claims.claim(
+                        assigned.request()
+                ).isEmpty()
+        );
+
+        assertEquals(0, activeJobs(assigned));
+        assertEquals(0L, countAttempts(assigned));
+        assertEquals(0L, countLeases(assigned));
+
+        assertEquals(
+                com.taskmesh.backend.assignment
+                        .AssignmentReceiptService
+                        .Disposition.DURABLY_QUEUED,
+
+                deliverAssignment(
+                        assigned,
+                        event,
+                        0L
+                )
+        );
+
+        // Kafka redelivery must preserve the same
+        // durable assignment receipt.
+
+        assertEquals(
+                com.taskmesh.backend.assignment
+                        .AssignmentReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                deliverAssignment(
+                        assigned,
+                        event,
+                        0L
+                )
+        );
+
+        var ownership = claims.claim(
+                assigned.request()
+        ).orElseThrow();
+
+        assertEquals(
+                event.eventId(),
+                ownership.execution().assignmentEventId()
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event.eventId()
+                )
+        );
+
+        assertEquals(1, activeJobs(assigned));
+        assertEquals(1L, countAttempts(assigned));
+        assertEquals(1L, countLeases(assigned));
+
+        var grant = grants.findGrant(
+                assigned.request()
+        ).orElseThrow();
+
+        assertEquals(
+                event.eventId(),
+                grant.assignmentEventId()
+        );
+
+        assertEquals(
+                ownership.attempt().attemptRowId(),
+                grant.attemptId()
+        );
+
+        assertEquals(
+                ownership.attempt().fencingToken(),
+                grant.fencingToken()
+        );
+
+        assertEquals(
+                ownership.executionVersion(),
+                grant.executionVersion()
+        );
+
+        var report = bindingTestReport(assigned);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                1L,
+                bindingResultCount(report.attemptId())
+        );
+
+        // No additional grant after durable
+        // result receipt.
+
+        assertTrue(
+                grants.findGrant(
+                        assigned.request()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(
+                        assigned.request()
+                ).isEmpty()
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_assignment_intents i
+
+                        JOIN outbox_events o
+                            ON o.event_id = i.event_id
+
+                        JOIN worker_assignment_inbox s
+                            ON s.event_id = i.event_id
+
+                        JOIN execution_attempts a
+                            ON a.assignment_event_id = i.event_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN worker_result_inbox r
+                            ON r.attempt_id = a.id
+                           AND r.assignment_event_id =
+                               i.event_id
+
+                        WHERE i.event_id = ?
+                          AND i.status = 'CLAIMED'
+                          AND a.status = 'RUNNING'
+                          AND l.status = 'ACTIVE'
+                          AND r.status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        event.eventId()
+                )
+        );
+
+        // Result application and worker capacity
+        // release belong to a later phase.
+
+        assertEquals(1, activeJobs(assigned));
+        assertFalse(isDiscoverable(assigned));
+    }
+
+    @Test
+    void shouldExcludeOutstandingIntentsUntilExplicitClosure() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        assertFalse(isDiscoverable(fixture));
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        WITH stamp AS MATERIALIZED (
+                            SELECT clock_timestamp() AS ts
+                        )
+
+                        UPDATE execution_assignment_intents i
+
+                        SET status = 'EXPIRED',
+                            closed_at = stamp.ts,
+                            close_reason = 'ASSIGNMENT_TIMEOUT',
+                            updated_at = stamp.ts,
+                            version = i.version + 1
+
+                        FROM stamp
+
+                        WHERE i.event_id = ?
+                          AND i.status = 'OPEN'
+                          AND i.expires_at <= stamp.ts
+                        """,
+
+                        event
+                )
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        var replacement = dispatcher.dispatch(
+                dispatchRequestFor(fixture)
+        ).orElseThrow();
+
+        assertNotEquals(
+                event,
+                replacement.event().eventId()
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        replacement.event().eventId()
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectDelayedSupersededDeliveryAndClaimReplacement() {
+
+        Fixture queued = freshDispatchFixture();
+
+        publish(queued, true);
+
+        var request = dispatchRequestFor(queued);
+
+        var original = dispatcher.dispatch(
+                request
+        ).orElseThrow();
+
+        AssignmentIntentTestFixtures.obsolete(
+                jdbc,
+                original.event().eventId()
+        );
+
+        assertTrue(isDiscoverable(queued));
+
+        var replacement = dispatcher.dispatch(
+                request
+        ).orElseThrow();
+
+        Fixture oldAssignment = withAssignment(
+                queued,
+                original.event().eventId()
+        );
+
+        Fixture currentAssignment = withAssignment(
+                queued,
+                replacement.event().eventId()
+        );
+
+        // A delayed original delivery may still be
+        // recorded by the receipt service.
+        //
+        // It must never establish ownership.
+
+        deliverAssignment(
+                oldAssignment,
+                original.event(),
+                0L
+        );
+
+        assertTrue(
+                claims.claim(
+                        oldAssignment.request()
+                ).isEmpty()
+        );
+
+        assertEquals(0, activeJobs(queued));
+        assertEquals(0L, countAttempts(queued));
+
+        assertEquals(
+                com.taskmesh.backend.assignment
+                        .AssignmentReceiptService
+                        .Disposition.DURABLY_QUEUED,
+
+                deliverAssignment(
+                        currentAssignment,
+                        replacement.event(),
+                        1L
+                )
+        );
+
+        assertTrue(
+                claims.claim(
+                        currentAssignment.request()
+                ).isPresent()
+        );
+
+        assertEquals(
+                "OBSOLETE",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        original.event().eventId()
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        replacement.event().eventId()
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        oldAssignment.request()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        currentAssignment.request()
+                ).isPresent()
+        );
+
+        assertEquals(1, activeJobs(queued));
+        assertEquals(1L, countAttempts(queued));
+        assertEquals(1L, countLeases(queued));
+    }
+
+    @Test
+    void shouldRetryAuthorizedClaimAfterLivePresenceRecovers() {
+
+        Fixture queued = freshDispatchFixture();
+
+        // Durable worker registration exists,
+        // but no live Redis presence has been published.
+
+        var dispatched = dispatcher.dispatch(
+                dispatchRequestFor(queued)
+        ).orElseThrow();
+
+        Fixture assigned = withAssignment(
+                queued,
+                dispatched.event().eventId()
+        );
+
+        deliverAssignment(
+                assigned,
+                dispatched.event(),
+                0L
+        );
+
+        assertTrue(
+                claims.claim(
+                        assigned.request()
+                ).isEmpty()
+        );
+
+        assertEquals(0, activeJobs(assigned));
+        assertEquals(0L, countAttempts(assigned));
+        assertEquals(0L, countLeases(assigned));
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        dispatched.event().eventId()
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        assigned.request()
+                ).isEmpty()
+        );
+
+        // Restore the correct live incarnation.
+
+        publish(assigned, true);
+
+        assertTrue(
+                claims.claim(
+                        assigned.request()
+                ).isPresent()
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        dispatched.event().eventId()
+                )
+        );
+
+        assertEquals(1, activeJobs(assigned));
+        assertEquals(1L, countAttempts(assigned));
+    }
+
+    @Test
+    void shouldRejectValidWireEventWithoutDurableDispatchAuthorization() {
+
+        Fixture queued = freshDispatchFixture();
+
+        publish(queued, true);
+
+        var eligible = dispatchEligibility.validate(
+                dispatchRequestFor(queued)
+        ).orElseThrow();
+
+        OffsetDateTime databaseTime =
+                jdbc.queryForObject(
+                        "SELECT clock_timestamp()",
+                        OffsetDateTime.class
+                );
+
+        assertNotNull(databaseTime);
+
+        // Construct a wire-valid event without
+        // persisting its dispatch authorization.
+
+        var unauthorized = assignmentEvents.create(
+                eligible,
+                databaseTime.toInstant()
+        );
+
+        Fixture received = withAssignment(
+                queued,
+                unauthorized.eventId()
+        );
+
+        assertEquals(
+                com.taskmesh.backend.assignment
+                        .AssignmentReceiptService
+                        .Disposition.DURABLY_QUEUED,
+
+                deliverAssignment(
+                        received,
+                        unauthorized,
+                        0L
+                )
+        );
+
+        assertTrue(
+                claims.claim(
+                        received.request()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        received.request()
+                ).isEmpty()
+        );
+
+        assertEquals(0, activeJobs(received));
+        assertEquals(0L, countAttempts(received));
+        assertEquals(0L, countLeases(received));
+
+        assertTrue(isDiscoverable(queued));
+
+        // A real transactional dispatch must
+        // remain possible after rejecting the receipt.
+
+        var authorized = dispatcher.dispatch(
+                dispatchRequestFor(queued)
+        ).orElseThrow();
+
+        Fixture assigned = withAssignment(
+                queued,
+                authorized.event().eventId()
+        );
+
+        deliverAssignment(
+                assigned,
+                authorized.event(),
+                1L
+        );
+
+        assertTrue(
+                claims.claim(
+                        assigned.request()
+                ).isPresent()
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        authorized.event().eventId()
+                )
+        );
+    }
+
+    /*
+     * Reuses existing worker and execution fixtures,
+     * removing their manually seeded assignment records.
+     *
+     * The new integration tests then create assignments
+     * exclusively through the real dispatch service.
+     */
+    private Fixture freshDispatchFixture() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+                        event
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM outbox_events
+                        WHERE event_id = ?
+                        """,
+                        event
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM worker_assignment_inbox
+                        WHERE event_id = ?
+                        """,
+                        event
+                )
+        );
+
+        return fixture;
+    }
+
+    private boolean isDiscoverable(
+            Fixture fixture
+    ) {
+
+        return discovery.discover(
+                100,
+                null
+        ).candidates()
+                .stream()
+                .anyMatch(candidate ->
+                        candidate.executionRowId()
+                                == fixture.executionRowId()
+                );
+    }
+
+    private DistributedDispatchEligibilityService.DispatchRequest
+    dispatchRequestFor(Fixture fixture) {
+
+        return new DistributedDispatchEligibilityService.DispatchRequest(
+                fixture.executionRowId(),
+                fixture.executionId(),
+                fixture.jobId(),
+                JobType.SIMULATION,
+                0L,
+                fixture.request().workerId(),
+                fixture.request().workerInstanceId()
+        );
+    }
+
+    private Fixture withAssignment(
+            Fixture fixture,
+            UUID eventId
+    ) {
+
+        return new Fixture(
+                fixture.jobId(),
+                fixture.workerRegistryId(),
+                fixture.executionRowId(),
+                fixture.executionId(),
+
+                new ClaimRequest(
+                        eventId,
+                        fixture.request().workerId(),
+                        fixture.request().workerInstanceId()
+                )
+        );
+    }
+
+    private com.taskmesh.backend.assignment
+            .AssignmentReceiptService.Disposition
+    deliverAssignment(
+
+            Fixture fixture,
+
+            com.taskmesh.common.event.EventEnvelope event,
+
+            long offset
+    ) {
+
+        var codec =
+                new com.taskmesh.common.event.EventJsonCodec();
+
+        var route = event.route();
+
+        return assignmentReceipts.receive(
+                fixture.request().workerId(),
+                route.topic().topicName(),
+                route.partitionKey(),
+                0,
+                offset,
+                codec.encode(event)
+        );
+    }
+
     private Fixture createClaimedFixture() {
 
         Fixture fixture = createFixture();
@@ -1035,6 +2585,11 @@ class DistributedExecutionClaimServiceTest {
 
         insertAssignment(fixture, eventId, 0L);
 
+        AssignmentIntentTestFixtures.authorizeReceipt(
+                jdbc,
+                eventId
+        );
+
         return fixture;
     }
 
@@ -1106,6 +2661,15 @@ class DistributedExecutionClaimServiceTest {
     }
 
     private void assertClaimed(Fixture fixture) {
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        fixture.request().assignmentEventId()
+                )
+        );
 
         assertEquals(1, activeJobs(fixture));
 

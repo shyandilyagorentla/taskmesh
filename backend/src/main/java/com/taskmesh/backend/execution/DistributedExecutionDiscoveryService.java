@@ -173,7 +173,13 @@ public class DistributedExecutionDiscoveryService {
                       SELECT 1
                       FROM execution_leases l
                       WHERE l.execution_id = e.id
-                        AND l.status = 'ACTIVE'
+                        AND l.status IN ('ACTIVE', 'REVOKED')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM execution_assignment_intents i
+                      WHERE i.execution_row_id = e.id
+                        AND i.status = 'OPEN'
                   )
                 """;
 
