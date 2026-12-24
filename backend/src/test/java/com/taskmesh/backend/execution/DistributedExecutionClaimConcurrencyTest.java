@@ -98,6 +98,24 @@ class DistributedExecutionClaimConcurrencyTest {
     private DistributedExecutionGrantService grants;
 
     @Autowired
+    private WorkerResultReceiptService resultReceipts;
+
+    @Autowired
+    private DistributedWorkerResultDiscoveryService resultDiscovery;
+
+    @Autowired
+    private DistributedWorkerResultApplicationService resultApplication;
+
+    @Autowired
+    private DistributedExecutionLeaseRecoveryDiscoveryService leaseRecoveryDiscovery;
+
+    @Autowired
+    private DistributedExecutionLeaseRecoveryService leaseRecovery;
+
+    @Autowired
+    private DistributedExecutionRetryService retryService;
+
+    @Autowired
     private JdbcTemplate jdbc;
 
     @Autowired
@@ -295,7 +313,13 @@ class DistributedExecutionClaimConcurrencyTest {
                                     """
                                     DELETE FROM outbox_events
                                     WHERE aggregate_id::text = ?
-                                      AND event_type = 'EXECUTION_STARTED'
+                                      AND aggregate_type = 'EXECUTION'
+                                      AND NOT EXISTS (
+                                          SELECT 1
+                                          FROM execution_assignment_intents i
+                                          WHERE i.event_id =
+                                                outbox_events.event_id
+                                      )
                                     """,
                                     execution.executionId().toString()
                             );
@@ -1808,6 +1832,2151 @@ class DistributedExecutionClaimConcurrencyTest {
                     failure
             );
         }
+    }
+
+
+    @Test
+    void shouldApplyCompetingWorkerResultExactlyOnce()
+            throws Exception {
+
+        verifyConcurrentResultApplication(false);
+    }
+
+    @Test
+    void shouldApplyWorkerResultAfterCompetingTransactionRollback()
+            throws Exception {
+
+        verifyConcurrentResultApplication(true);
+    }
+
+    @Test
+    void shouldRecoverCompetingExpiredLeaseExactlyOnce()
+            throws Exception {
+
+        verifyConcurrentLeaseRecovery(false);
+    }
+
+    @Test
+    void shouldRecoverExpiredLeaseAfterCompetingTransactionRollback()
+            throws Exception {
+
+        verifyConcurrentLeaseRecovery(true);
+    }
+
+    @Test
+    void shouldScheduleCompetingRetriesExactlyOnce()
+            throws Exception {
+
+        verifyConcurrentRetryScheduling(false);
+    }
+
+    @Test
+    void shouldScheduleRetryAfterCompetingTransactionRollback()
+            throws Exception {
+
+        verifyConcurrentRetryScheduling(true);
+    }
+
+    @Test
+    void shouldRequeueCompetingDueRetriesExactlyOnce()
+            throws Exception {
+
+        verifyConcurrentRetryRequeue(false);
+    }
+
+    @Test
+    void shouldRequeueRetryAfterCompetingTransactionRollback()
+            throws Exception {
+
+        verifyConcurrentRetryRequeue(true);
+    }
+
+    private record RecoveryFixture(
+
+            WorkerFixture worker,
+
+            ExecutionFixture execution,
+
+            ClaimRequest request
+    ) {}
+
+    private RecoveryFixture createCommittedRecoveryFixture() {
+
+        WorkerFixture worker = createWorker();
+
+        ExecutionFixture execution =
+                createExecution();
+
+        ClaimRequest request =
+                createAssignment(
+                        worker,
+                        execution
+                );
+
+        Long intentCount = jdbc.queryForObject(
+                """
+                SELECT count(*)
+
+                FROM execution_assignment_intents
+
+                WHERE event_id = ?
+                """,
+
+                Long.class,
+
+                request.assignmentEventId()
+        );
+
+        assertNotNull(intentCount);
+
+        if (intentCount == 0L) {
+
+            AssignmentIntentTestFixtures.authorizeReceipt(
+                    jdbc,
+                    request.assignmentEventId()
+            );
+        }
+
+        assertTrue(
+                claims.claim(request).isPresent()
+        );
+
+        assertEquals(1, activeJobs(worker));
+
+        return new RecoveryFixture(
+                worker,
+                execution,
+                request
+        );
+    }
+
+    private DistributedWorkerResultDiscoveryService.Candidate
+    receiveCommittedResult(
+            RecoveryFixture fixture,
+            boolean successful
+    ) {
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        com.taskmesh.common.execution.HandlerExecutionOutcome
+                outcome;
+
+        if (successful) {
+
+            outcome =
+                    com.taskmesh.common.execution
+                            .HandlerExecutionOutcome.success(
+
+                                    com.taskmesh.common.execution
+                                            .JobHandlerResult.success(
+                                                    Map.of(
+                                                            "status",
+                                                            "completed",
+
+                                                            "records",
+                                                            42
+                                                    )
+                                            )
+                            );
+
+        } else {
+
+            outcome =
+                    com.taskmesh.common.execution
+                            .HandlerExecutionOutcome.failure(
+
+                                    com.taskmesh.common.execution
+                                            .JobHandlerException.Code
+                                            .TRANSIENT_FAILURE,
+
+                                    "Controlled concurrency retry"
+                            );
+        }
+
+        var report =
+                com.taskmesh.common.execution
+                        .WorkerExecutionResult.fromGrant(
+
+                                UUID.randomUUID(),
+
+                                grant,
+
+                                grant.startedAt(),
+
+                                outcome
+                        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+
+                        fixture.worker().workerId(),
+
+                        report
+                )
+        );
+
+        return resultDiscovery.discover(100, null)
+
+                .candidates()
+
+                .stream()
+
+                .filter(candidate ->
+                        candidate.reportId()
+                                .equals(report.reportId())
+                )
+
+                .findFirst()
+
+                .orElseThrow();
+    }
+
+    private void verifyConcurrentResultApplication(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        var candidate =
+                receiveCommittedResult(fixture, true);
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> resultApplication.apply(candidate),
+
+                () -> resultApplication.apply(candidate),
+
+                rollbackFirst
+        );
+
+        assertExpectedRecoveryRace(
+                race,
+                rollbackFirst
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture.worker())
+        );
+
+        assertEquals(
+                initialWorkerVersion + 1,
+
+                workerVersion(fixture.worker())
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox r
+
+                        JOIN execution_attempts a
+                            ON a.id = r.attempt_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = r.execution_row_id
+
+                        WHERE r.report_id = ?
+
+                          AND r.status = 'APPLIED'
+
+                          AND r.version = ?
+
+                          AND a.status = 'SUCCEEDED'
+
+                          AND a.result_payload =
+                              r.result_payload
+
+                          AND l.status = 'RELEASED'
+
+                          AND l.release_reason =
+                              'ATTEMPT_COMPLETED'
+
+                          AND e.status = 'SUCCEEDED'
+
+                          AND e.version = ?
+
+                          AND e.result_payload =
+                              r.result_payload
+
+                          AND e.attempt_count = 1
+                        """,
+
+                        Long.class,
+
+                        candidate.reportId(),
+
+                        candidate.receiptVersion() + 1,
+
+                        candidate.executionVersion() + 1
+                )
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+                "EXECUTION_SUCCEEDED"
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+    }
+
+    private void expireCommittedOwnership(
+            RecoveryFixture fixture
+    ) {
+
+        transactions.executeWithoutResult(
+                status -> {
+
+                    configureTimeouts();
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    WITH stamp AS MATERIALIZED (
+
+                                        SELECT clock_timestamp()
+                                                - interval '400 seconds'
+                                                AS ts
+                                    )
+
+                                    UPDATE job_executions e
+
+                                    SET started_at = stamp.ts,
+
+                                        scheduled_at =
+                                            stamp.ts
+                                            - interval '120 seconds',
+
+                                        available_at =
+                                            stamp.ts
+                                            - interval '60 seconds',
+
+                                        queued_at =
+                                            stamp.ts
+                                            - interval '30 seconds'
+
+                                    FROM stamp
+
+                                    WHERE e.id = ?
+
+                                      AND e.status = 'RUNNING'
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    UPDATE execution_attempts a
+
+                                    SET started_at = e.started_at
+
+                                    FROM job_executions e
+
+                                    WHERE a.execution_id = e.id
+
+                                      AND e.id = ?
+
+                                      AND a.status = 'RUNNING'
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    UPDATE execution_leases l
+
+                                    SET acquired_at = e.started_at,
+
+                                        renewed_at = e.started_at,
+
+                                        expires_at =
+                                            e.started_at
+                                            + interval '330 seconds'
+
+                                    FROM job_executions e
+
+                                    WHERE l.execution_id = e.id
+
+                                      AND e.id = ?
+
+                                      AND l.status = 'ACTIVE'
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+                }
+        );
+    }
+
+    private void verifyConcurrentLeaseRecovery(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        expireCommittedOwnership(fixture);
+
+        var candidate =
+                leaseRecoveryDiscovery.discover(100)
+
+                        .stream()
+
+                        .filter(item ->
+                                item.executionRowId()
+                                        == fixture.execution().id()
+                        )
+
+                        .findFirst()
+
+                        .orElseThrow();
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> leaseRecovery.recover(candidate),
+
+                () -> leaseRecovery.recover(candidate),
+
+                rollbackFirst
+        );
+
+        assertExpectedRecoveryRace(
+                race,
+                rollbackFirst
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture.worker())
+        );
+
+        assertEquals(
+                initialWorkerVersion + 1,
+
+                workerVersion(fixture.worker())
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions e
+
+                        JOIN execution_attempts a
+                            ON a.execution_id = e.id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'TIMED_OUT'
+
+                          AND e.version = ?
+
+                          AND e.completed_at IS NULL
+
+                          AND e.attempt_count = 1
+
+                          AND a.status = 'ABANDONED'
+
+                          AND a.completed_at IS NOT NULL
+
+                          AND a.error_code = 'LEASE_EXPIRED'
+
+                          AND l.status = 'EXPIRED'
+
+                          AND l.release_reason =
+                              'LEASE_EXPIRED'
+
+                          AND l.released_at >= l.expires_at
+
+                          AND l.fencing_token =
+                              a.fencing_token
+                        """,
+
+                        Long.class,
+
+                        fixture.execution().id(),
+
+                        candidate.executionVersion() + 1
+                )
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+                "EXECUTION_TIMED_OUT"
+        );
+
+        assertFalse(
+                leaseRecovery.recover(candidate)
+        );
+
+        var remainingRecoveryCandidates =
+                leaseRecoveryDiscovery.discover(100);
+
+        assertTrue(
+                remainingRecoveryCandidates.isEmpty(),
+
+                () -> "Unexpected remaining recovery candidates: "
+                        + remainingRecoveryCandidates
+        );
+    }
+
+    private DistributedExecutionRetryService.Candidate
+    findCommittedRetryCandidate(
+            RecoveryFixture fixture
+    ) {
+
+        return retryService.discover(100)
+
+                .stream()
+
+                .filter(candidate ->
+                        candidate.executionRowId()
+                                == fixture.execution().id()
+                )
+
+                .findFirst()
+
+                .orElseThrow();
+    }
+
+    private RecoveryFixture createCommittedRetryFixture() {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        var failure =
+                receiveCommittedResult(fixture, false);
+
+        assertTrue(
+                resultApplication.apply(failure)
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture.worker())
+        );
+
+        return fixture;
+    }
+
+    private void verifyConcurrentRetryScheduling(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        RecoveryFixture fixture =
+                createCommittedRetryFixture();
+
+        var candidate =
+                findCommittedRetryCandidate(fixture);
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> retryService.advance(candidate),
+
+                () -> retryService.advance(candidate),
+
+                rollbackFirst
+        );
+
+        assertExpectedRecoveryRace(
+                race,
+                rollbackFirst
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND status = 'RETRY_SCHEDULED'
+
+                          AND version = ?
+
+                          AND next_retry_at IS NOT NULL
+
+                          AND next_retry_at = available_at
+
+                          AND completed_at IS NULL
+
+                          AND attempt_count = 1
+                        """,
+
+                        Long.class,
+
+                        fixture.execution().id(),
+
+                        candidate.executionVersion() + 1
+                )
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture.worker())
+        );
+
+        assertEquals(
+                initialWorkerVersion,
+
+                workerVersion(fixture.worker())
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+                "EXECUTION_RETRY_SCHEDULED"
+        );
+
+        assertFalse(
+                retryService.advance(candidate)
+        );
+
+        assertHistoricalRetryOwnership(fixture);
+    }
+
+    private void verifyConcurrentRetryRequeue(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        RecoveryFixture fixture =
+                createCommittedRetryFixture();
+
+        var failure =
+                findCommittedRetryCandidate(fixture);
+
+        assertTrue(
+                retryService.advance(failure)
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        WITH stamp AS MATERIALIZED (
+
+                            SELECT clock_timestamp()
+                                    - interval '1 second'
+                                    AS ts
+                        )
+
+                        UPDATE job_executions e
+
+                        SET next_retry_at = stamp.ts,
+
+                            available_at = stamp.ts
+
+                        FROM stamp
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'RETRY_SCHEDULED'
+                        """,
+
+                        fixture.execution().id()
+                )
+        );
+
+        var due =
+                findCommittedRetryCandidate(fixture);
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> retryService.advance(due),
+
+                () -> retryService.advance(due),
+
+                rollbackFirst
+        );
+
+        assertExpectedRecoveryRace(
+                race,
+                rollbackFirst
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND status = 'QUEUED'
+
+                          AND version = ?
+
+                          AND attempt_count = 1
+
+                          AND next_retry_at IS NULL
+
+                          AND started_at IS NULL
+
+                          AND completed_at IS NULL
+
+                          AND queued_at IS NOT NULL
+
+                          AND available_at <=
+                              clock_timestamp()
+                        """,
+
+                        Long.class,
+
+                        fixture.execution().id(),
+
+                        due.executionVersion() + 1
+                )
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture.worker())
+        );
+
+        assertEquals(
+                initialWorkerVersion,
+
+                workerVersion(fixture.worker())
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+                "EXECUTION_RETRY_SCHEDULED"
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+                "EXECUTION_QUEUED"
+        );
+
+        assertFalse(
+                retryService.advance(due)
+        );
+
+        assertHistoricalRetryOwnership(fixture);
+
+        assertTrue(
+                claims.claim(fixture.request())
+                        .isEmpty()
+        );
+    }
+
+    private void assertHistoricalRetryOwnership(
+            RecoveryFixture fixture
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN worker_result_inbox r
+                            ON r.attempt_id = a.id
+
+                        WHERE a.execution_id = ?
+
+                          AND a.attempt_number = 1
+
+                          AND a.status = 'FAILED'
+
+                          AND a.error_code =
+                              'TRANSIENT_FAILURE'
+
+                          AND l.status = 'RELEASED'
+
+                          AND r.status = 'APPLIED'
+                        """,
+
+                        Long.class,
+
+                        fixture.execution().id()
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(fixture.request())
+                        .isEmpty()
+        );
+    }
+
+    private void assertExpectedRecoveryRace(
+            RaceResult race,
+            boolean rollbackFirst
+    ) {
+
+        // Transaction A executes its operation
+        // successfully before committing or rolling back.
+
+        assertTrue(race.firstAccepted());
+
+        // B succeeds only if A rolls back.
+
+        assertEquals(
+                rollbackFirst,
+
+                race.secondAccepted()
+        );
+    }
+
+    private void assertSingleRecoveryEvent(
+            RecoveryFixture fixture,
+            String eventType
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action = ?
+                        """,
+
+                        Long.class,
+
+                        fixture.execution()
+                                .executionId()
+                                .toString(),
+
+                        eventType
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_type = 'EXECUTION'
+
+                          AND aggregate_id = ?
+
+                          AND event_type = ?
+
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        fixture.execution()
+                                .executionId()
+                                .toString(),
+
+                        eventType
+                )
+        );
+    }
+
+
+    @Test
+    void shouldPreserveCommittedReceiptAgainstWaitingRecovery()
+            throws Exception {
+
+        verifyReceiptRecoveryRace(false);
+    }
+
+    @Test
+    void shouldRecoverWhenCompetingReceiptTransactionRollsBack()
+            throws Exception {
+
+        verifyReceiptRecoveryRace(true);
+    }
+
+    @Test
+    void shouldPreventStaleRecoveryAfterResultApplicationCommits()
+            throws Exception {
+
+        verifyApplicationRecoveryRace(false);
+    }
+
+    @Test
+    void shouldProtectDurableReceiptAfterResultApplicationRollsBack()
+            throws Exception {
+
+        verifyApplicationRecoveryRace(true);
+    }
+
+    @Test
+    void shouldReleaseBothSharedWorkerSlotsDuringConcurrentCompletion()
+            throws Exception {
+
+        WorkerFixture worker = createWorker();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET max_concurrent_jobs = 2,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        worker.id()
+                )
+        );
+
+        var snapshot = new WorkerPresenceSnapshot(
+
+                worker.workerId(),
+
+                worker.instanceId(),
+
+                2L,
+
+                2,
+
+                0,
+
+                2,
+
+                0,
+
+                true
+        );
+
+        assertEquals(
+                WorkerPresenceRedisRepository
+                        .UpdateResult.ACCEPTED,
+
+                presence.update(snapshot, 60)
+        );
+
+        RecoveryFixture first =
+                createSharedWorkerRecoveryFixture(worker);
+
+        RecoveryFixture second =
+                createSharedWorkerRecoveryFixture(worker);
+
+        assertEquals(2, activeJobs(worker));
+
+        long initialWorkerVersion =
+                workerVersion(worker);
+
+        var firstResult =
+                receiveCommittedResult(first, true);
+
+        var secondResult =
+                receiveCommittedResult(second, true);
+
+        RaceResult race = raceOperations(
+
+                () -> resultApplication.apply(firstResult),
+
+                () -> resultApplication.apply(secondResult),
+
+                false
+        );
+
+        assertTrue(race.firstAccepted());
+
+        assertTrue(race.secondAccepted());
+
+        assertEquals(0, activeJobs(worker));
+
+        assertEquals(
+                initialWorkerVersion + 2,
+
+                workerVersion(worker)
+        );
+
+        assertCompletedCrossCoordinatorResult(
+                first,
+                firstResult
+        );
+
+        assertCompletedCrossCoordinatorResult(
+                second,
+                secondResult
+        );
+
+        assertFalse(
+                resultApplication.apply(firstResult)
+        );
+
+        assertFalse(
+                resultApplication.apply(secondResult)
+        );
+
+        assertEquals(
+                initialWorkerVersion + 2,
+
+                workerVersion(worker)
+        );
+    }
+
+    @Test
+    void shouldRollbackCompleteResultApplicationWithoutCompetitor() {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        var candidate =
+                receiveCommittedResult(fixture, true);
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        transactions.executeWithoutResult(
+                transaction -> {
+
+                    configureTimeouts();
+
+                    assertTrue(
+                            resultApplication.apply(candidate)
+                    );
+
+                    assertCompletedCrossCoordinatorResult(
+                            fixture,
+                            candidate
+                    );
+
+                    assertEquals(
+                            0,
+
+                            activeJobs(fixture.worker())
+                    );
+
+                    transaction.setRollbackOnly();
+                }
+        );
+
+        // Inspect committed state before allowing
+        // another transaction to apply the receipt.
+
+        assertResultApplicationRolledBack(
+                fixture,
+                candidate,
+                initialWorkerVersion
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertCompletedCrossCoordinatorResult(
+                fixture,
+                candidate
+        );
+
+        assertEquals(
+                initialWorkerVersion + 1,
+
+                workerVersion(fixture.worker())
+        );
+    }
+
+    @Test
+    void shouldRollbackResultApplicationWhenOutboxInsertionFails() {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        var candidate =
+                receiveCommittedResult(fixture, true);
+
+        long initialWorkerVersion =
+                workerVersion(fixture.worker());
+
+        String constraintName =
+                "chk_test_reject_completion_event";
+
+        RuntimeException failure = assertThrows(
+
+                RuntimeException.class,
+
+                () -> transactions.executeWithoutResult(
+                        transaction -> {
+
+                            configureTimeouts();
+
+                            /*
+                             * PostgreSQL transactional DDL.
+                             *
+                             * Reject only this fixture's
+                             * successful completion event.
+                             *
+                             * NOT VALID avoids scanning
+                             * pre-existing outbox rows.
+                             *
+                             * The transaction rollback
+                             * removes the test constraint.
+                             */
+
+                            jdbc.execute(
+                                    """
+                                    ALTER TABLE outbox_events
+
+                                    ADD CONSTRAINT %s
+
+                                    CHECK (
+
+                                        event_type <>
+                                            'EXECUTION_SUCCEEDED'
+
+                                        OR aggregate_id::text <>
+                                            '%s'
+                                    )
+
+                                    NOT VALID
+                                    """.formatted(
+
+                                            constraintName,
+
+                                            fixture.execution()
+                                                    .executionId()
+                                    )
+                            );
+
+                            assertTrue(
+                                    resultApplication.apply(
+                                            candidate
+                                    )
+                            );
+                        }
+                )
+        );
+
+        /*
+         * Verify the intended database constraint,
+         * not an unrelated runtime exception.
+         */
+
+        boolean expectedConstraintFailure = false;
+
+        Throwable cause = failure;
+
+        while (cause != null) {
+
+            if (cause instanceof java.sql.SQLException sql) {
+
+                if ("23514".equals(sql.getSQLState())
+
+                        && sql.getMessage() != null
+
+                        && sql.getMessage().contains(
+                                constraintName
+                        )) {
+
+                    expectedConstraintFailure = true;
+
+                    break;
+                }
+            }
+
+            cause = cause.getCause();
+        }
+
+        assertTrue(
+                expectedConstraintFailure,
+
+                () -> "Unexpected failure: " + failure
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM pg_constraint
+
+                        WHERE conname = ?
+
+                          AND conrelid =
+                              'outbox_events'::regclass
+                        """,
+
+                        Long.class,
+
+                        constraintName
+                )
+        );
+
+        assertResultApplicationRolledBack(
+                fixture,
+                candidate,
+                initialWorkerVersion
+        );
+
+        // Retry after the database failure.
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertCompletedCrossCoordinatorResult(
+                fixture,
+                candidate
+        );
+
+        assertEquals(
+                initialWorkerVersion + 1,
+
+                workerVersion(fixture.worker())
+        );
+    }
+
+    private record ReceiptRecoveryFixture(
+
+            RecoveryFixture ownership,
+
+            com.taskmesh.common.execution.WorkerExecutionResult
+                    report,
+
+            DistributedExecutionLeaseRecoveryDiscoveryService
+                    .Candidate recovery
+
+    ) {}
+
+    private ReceiptRecoveryFixture prepareReceiptRecoveryRace() {
+
+        RecoveryFixture fixture =
+                createCommittedRecoveryFixture();
+
+        /*
+         * Reuse the existing historical ownership
+         * fixture and shift it to 60 seconds old.
+         *
+         * The execution's normal budget is 300s.
+         * Its original lease budget is 330s.
+         */
+
+        expireCommittedOwnership(fixture);
+
+        transactions.executeWithoutResult(
+                transaction -> {
+
+                    configureTimeouts();
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    UPDATE job_executions
+
+                                    SET started_at =
+                                        started_at
+                                        + interval '340 seconds'
+
+                                    WHERE id = ?
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    UPDATE execution_attempts a
+
+                                    SET started_at = e.started_at
+
+                                    FROM job_executions e
+
+                                    WHERE a.execution_id = e.id
+
+                                      AND e.id = ?
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+
+                    assertEquals(
+                            1,
+
+                            jdbc.update(
+                                    """
+                                    UPDATE execution_leases l
+
+                                    SET acquired_at = e.started_at,
+
+                                        renewed_at = e.started_at,
+
+                                        expires_at =
+                                            e.started_at
+                                            + interval '330 seconds'
+
+                                    FROM job_executions e
+
+                                    WHERE l.execution_id = e.id
+
+                                      AND e.id = ?
+                                    """,
+
+                                    fixture.execution().id()
+                            )
+                    );
+                }
+        );
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var outcome =
+                com.taskmesh.common.execution
+                        .HandlerExecutionOutcome.success(
+
+                                com.taskmesh.common.execution
+                                        .JobHandlerResult.success(
+                                                Map.of(
+                                                        "status",
+                                                        "completed",
+
+                                                        "records",
+                                                        42
+                                                )
+                                        )
+                        );
+
+        var report =
+                com.taskmesh.common.execution
+                        .WorkerExecutionResult.fromGrant(
+
+                                UUID.randomUUID(),
+
+                                grant,
+
+                                grant.startedAt(),
+
+                                outcome
+                        );
+
+        /*
+         * Controlled expiry fixture.
+         *
+         * Discover a recovery candidate without
+         * waiting several minutes in real time.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                            acquired_at
+                            + interval '30 seconds'
+
+                        WHERE execution_id = ?
+
+                          AND status = 'ACTIVE'
+                        """,
+
+                        fixture.execution().id()
+                )
+        );
+
+        var recovery =
+                leaseRecoveryDiscovery.discover(100)
+
+                        .stream()
+
+                        .filter(candidate ->
+                                candidate.executionRowId()
+                                        == fixture.execution().id()
+                        )
+
+                        .findFirst()
+
+                        .orElseThrow();
+
+        return new ReceiptRecoveryFixture(
+
+                fixture,
+
+                report,
+
+                recovery
+        );
+    }
+
+    private boolean receiveBeforeControlledExpiration(
+            ReceiptRecoveryFixture fixture
+    ) {
+
+        /*
+         * This method must execute inside the
+         * first race transaction.
+         *
+         * Lock the worker before changing the
+         * controlled lease deadline.
+         */
+
+        assertEquals(
+                fixture.ownership().worker().id(),
+
+                jdbc.queryForObject(
+                        """
+                        SELECT id
+
+                        FROM workers
+
+                        WHERE id = ?
+
+                        FOR UPDATE
+                        """,
+
+                        Long.class,
+
+                        fixture.ownership().worker().id()
+                )
+        );
+
+        /*
+         * Temporarily restore the original valid
+         * lease deadline to accept the genuine report.
+         *
+         * Afterwards, restore the expired deadline
+         * to model expiration following receipt.
+         *
+         * These timestamp changes are test-only.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                            acquired_at
+                            + interval '330 seconds'
+
+                        WHERE id = ?
+
+                          AND status = 'ACTIVE'
+                        """,
+
+                        fixture.recovery().leaseRowId()
+                )
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+
+                        fixture.ownership()
+                                .worker()
+                                .workerId(),
+
+                        fixture.report()
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at = ?
+
+                        WHERE id = ?
+
+                          AND status = 'ACTIVE'
+                        """,
+
+                        fixture.recovery().expiresAt(),
+
+                        fixture.recovery().leaseRowId()
+                )
+        );
+
+        return true;
+    }
+
+    private void verifyReceiptRecoveryRace(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        ReceiptRecoveryFixture fixture =
+                prepareReceiptRecoveryRace();
+
+        RecoveryFixture ownership =
+                fixture.ownership();
+
+        long workerVersionBefore =
+                workerVersion(ownership.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> receiveBeforeControlledExpiration(
+                        fixture
+                ),
+
+                () -> leaseRecovery.recover(
+                        fixture.recovery()
+                ),
+
+                rollbackFirst
+        );
+
+        assertTrue(race.firstAccepted());
+
+        assertEquals(
+                rollbackFirst,
+
+                race.secondAccepted()
+        );
+
+        if (rollbackFirst) {
+
+            assertEquals(
+                    0L,
+
+                    jdbc.queryForObject(
+                            """
+                            SELECT count(*)
+
+                            FROM worker_result_inbox
+
+                            WHERE report_id = ?
+                            """,
+
+                            Long.class,
+
+                            fixture.report().reportId()
+                    )
+            );
+
+            assertEquals(
+                    0,
+
+                    activeJobs(ownership.worker())
+            );
+
+            assertEquals(
+                    workerVersionBefore + 1,
+
+                    workerVersion(ownership.worker())
+            );
+
+            assertSingleRecoveryEvent(
+                    ownership,
+                    "EXECUTION_TIMED_OUT"
+            );
+
+            assertEquals(
+                    1L,
+
+                    jdbc.queryForObject(
+                            """
+                            SELECT count(*)
+
+                            FROM job_executions e
+
+                            JOIN execution_attempts a
+                                ON a.execution_id = e.id
+
+                            JOIN execution_leases l
+                                ON l.attempt_id = a.id
+
+                            WHERE e.id = ?
+
+                              AND e.status = 'TIMED_OUT'
+
+                              AND a.status = 'ABANDONED'
+
+                              AND l.status = 'EXPIRED'
+                            """,
+
+                            Long.class,
+
+                            ownership.execution().id()
+                    )
+            );
+
+        } else {
+
+            assertEquals(
+                    workerVersionBefore,
+
+                    workerVersion(ownership.worker())
+            );
+
+            assertEquals(
+                    1,
+
+                    activeJobs(ownership.worker())
+            );
+
+            var receipt = findCrossCoordinatorReceipt(
+                    fixture.report().reportId()
+            );
+
+            assertFalse(
+                    leaseRecovery.recover(
+                            fixture.recovery()
+                    )
+            );
+
+            assertTrue(
+                    resultApplication.apply(receipt)
+            );
+
+            assertCompletedCrossCoordinatorResult(
+                    ownership,
+                    receipt
+            );
+
+            assertEquals(
+                    workerVersionBefore + 1,
+
+                    workerVersion(ownership.worker())
+            );
+        }
+    }
+
+    private void verifyApplicationRecoveryRace(
+            boolean rollbackFirst
+    ) throws Exception {
+
+        ReceiptRecoveryFixture fixture =
+                prepareReceiptRecoveryRace();
+
+        RecoveryFixture ownership =
+                fixture.ownership();
+
+        // Receipt is committed before either
+        // competing application/recovery transaction.
+
+        transactions.executeWithoutResult(
+                transaction -> {
+
+                    configureTimeouts();
+
+                    assertTrue(
+                            receiveBeforeControlledExpiration(
+                                    fixture
+                            )
+                    );
+                }
+        );
+
+        var receipt = findCrossCoordinatorReceipt(
+                fixture.report().reportId()
+        );
+
+        long workerVersionBefore =
+                workerVersion(ownership.worker());
+
+        RaceResult race = raceOperations(
+
+                () -> resultApplication.apply(receipt),
+
+                () -> leaseRecovery.recover(
+                        fixture.recovery()
+                ),
+
+                rollbackFirst
+        );
+
+        assertTrue(race.firstAccepted());
+
+        /*
+         * Recovery must fail in both cases.
+         *
+         * Commit: ownership already finalized.
+         *
+         * Rollback: the original durable receipt
+         * still protects ownership from recovery.
+         */
+
+        assertFalse(race.secondAccepted());
+
+        if (rollbackFirst) {
+
+            assertEquals(
+                    workerVersionBefore,
+
+                    workerVersion(ownership.worker())
+            );
+
+            assertEquals(
+                    1,
+
+                    activeJobs(ownership.worker())
+            );
+
+            assertEquals(
+                    1L,
+
+                    jdbc.queryForObject(
+                            """
+                            SELECT count(*)
+
+                            FROM worker_result_inbox r
+
+                            JOIN execution_attempts a
+                                ON a.id = r.attempt_id
+
+                            JOIN execution_leases l
+                                ON l.attempt_id = a.id
+
+                            JOIN job_executions e
+                                ON e.id = r.execution_row_id
+
+                            WHERE r.report_id = ?
+
+                              AND r.status = 'PENDING'
+
+                              AND r.processed_at IS NULL
+
+                              AND r.version = ?
+
+                              AND a.status = 'RUNNING'
+
+                              AND l.status = 'ACTIVE'
+
+                              AND e.status = 'RUNNING'
+                            """,
+
+                            Long.class,
+
+                            receipt.reportId(),
+
+                            receipt.receiptVersion()
+                    )
+            );
+
+            assertTrue(
+                    resultApplication.apply(receipt)
+            );
+        }
+
+        assertCompletedCrossCoordinatorResult(
+                ownership,
+                receipt
+        );
+
+        assertEquals(
+                workerVersionBefore + 1,
+
+                workerVersion(ownership.worker())
+        );
+
+        assertEquals(
+                0,
+
+                activeJobs(ownership.worker())
+        );
+
+        assertFalse(
+                leaseRecovery.recover(
+                        fixture.recovery()
+                )
+        );
+    }
+
+    private RecoveryFixture createSharedWorkerRecoveryFixture(
+            WorkerFixture worker
+    ) {
+
+        ExecutionFixture execution =
+                createExecution();
+
+        ClaimRequest request =
+                createAssignment(worker, execution);
+
+        Long count = jdbc.queryForObject(
+                """
+                SELECT count(*)
+
+                FROM execution_assignment_intents
+
+                WHERE event_id = ?
+                """,
+
+                Long.class,
+
+                request.assignmentEventId()
+        );
+
+        assertNotNull(count);
+
+        if (count == 0L) {
+
+            AssignmentIntentTestFixtures.authorizeReceipt(
+
+                    jdbc,
+
+                    request.assignmentEventId()
+            );
+        }
+
+        assertTrue(
+                claims.claim(request).isPresent()
+        );
+
+        return new RecoveryFixture(
+
+                worker,
+
+                execution,
+
+                request
+        );
+    }
+
+    private DistributedWorkerResultDiscoveryService.Candidate
+    findCrossCoordinatorReceipt(UUID reportId) {
+
+        return resultDiscovery.discover(100, null)
+
+                .candidates()
+
+                .stream()
+
+                .filter(candidate ->
+                        candidate.reportId().equals(reportId)
+                )
+
+                .findFirst()
+
+                .orElseThrow();
+    }
+
+    private void assertCompletedCrossCoordinatorResult(
+
+            RecoveryFixture fixture,
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    receipt
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox r
+
+                        JOIN execution_attempts a
+                            ON a.id = r.attempt_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = r.execution_row_id
+
+                        WHERE r.report_id = ?
+
+                          AND r.status = 'APPLIED'
+
+                          AND r.version = ?
+
+                          AND r.processed_at IS NOT NULL
+
+                          AND a.status = 'SUCCEEDED'
+
+                          AND a.completed_at = r.finished_at
+
+                          AND a.result_payload =
+                              r.result_payload
+
+                          AND l.status = 'RELEASED'
+
+                          AND l.release_reason =
+                              'ATTEMPT_COMPLETED'
+
+                          AND e.status = 'SUCCEEDED'
+
+                          AND e.version = ?
+
+                          AND e.result_payload =
+                              r.result_payload
+                        """,
+
+                        Long.class,
+
+                        receipt.reportId(),
+
+                        receipt.receiptVersion() + 1,
+
+                        receipt.executionVersion() + 1
+                )
+        );
+
+        assertSingleRecoveryEvent(
+                fixture,
+
+                "EXECUTION_SUCCEEDED"
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_id::text = ?
+
+                          AND event_type IN (
+
+                              'EXECUTION_TIMED_OUT',
+
+                              'EXECUTION_DEAD_LETTERED',
+
+                              'EXECUTION_FAILED'
+                          )
+                        """,
+
+                        Long.class,
+
+                        fixture.execution()
+                                .executionId()
+                                .toString()
+                )
+        );
+    }
+
+    private void assertResultApplicationRolledBack(
+
+            RecoveryFixture fixture,
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    receipt,
+
+            long initialWorkerVersion
+    ) {
+
+        assertEquals(
+                initialWorkerVersion,
+
+                workerVersion(fixture.worker())
+        );
+
+        assertEquals(
+                1,
+
+                activeJobs(fixture.worker())
+        );
+
+        assertOwner(
+
+                fixture.worker(),
+
+                fixture.execution(),
+
+                fixture.request()
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox r
+
+                        JOIN execution_attempts a
+                            ON a.id = r.attempt_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = r.execution_row_id
+
+                        WHERE r.report_id = ?
+
+                          AND r.status = 'PENDING'
+
+                          AND r.version = ?
+
+                          AND r.processed_at IS NULL
+
+                          AND r.rejection_reason IS NULL
+
+                          AND a.status = 'RUNNING'
+
+                          AND a.completed_at IS NULL
+
+                          AND a.result_payload IS NULL
+
+                          AND l.status = 'ACTIVE'
+
+                          AND l.released_at IS NULL
+
+                          AND e.status = 'RUNNING'
+
+                          AND e.version = ?
+
+                          AND e.completed_at IS NULL
+
+                          AND e.result_payload IS NULL
+                        """,
+
+                        Long.class,
+
+                        receipt.reportId(),
+
+                        receipt.receiptVersion(),
+
+                        receipt.executionVersion()
+                )
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_id::text = ?
+
+                          AND event_type =
+                              'EXECUTION_SUCCEEDED'
+                        """,
+
+                        Long.class,
+
+                        fixture.execution()
+                                .executionId()
+                                .toString()
+                )
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action =
+                              'EXECUTION_SUCCEEDED'
+                        """,
+
+                        Long.class,
+
+                        fixture.execution()
+                                .executionId()
+                                .toString()
+                )
+        );
+
+        assertEquals(
+                receipt,
+
+                findCrossCoordinatorReceipt(
+                        receipt.reportId()
+                )
+        );
     }
 
     private WorkerFixture createWorker() {

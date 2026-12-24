@@ -428,3 +428,14 @@ Phase 10.6: Expiration and Ownership Recovery.
 This phase will integrate safe assignment expiration,
 obsolete assignment closure, execution lease recovery,
 durable result application and capacity release.
+
+## Distributed execution recovery
+
+Phase 10.6 extends the distributed assignment architecture
+with intent expiration, obsolete assignment recovery,
+outbox suppression, expired lease recovery, durable result
+application, retry scheduling and result reconciliation.
+
+See [Distributed Execution Recovery](distributed-execution-recovery.md)
+for the ownership protocol, transaction guarantees,
+concurrency verification and operational boundaries.

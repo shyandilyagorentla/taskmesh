@@ -5,11 +5,13 @@ public enum OutboxStatus {
     PENDING,
     PROCESSING,
     PUBLISHED,
-    FAILED;
+    FAILED,
+    SUPPRESSED;
 
     public boolean isTerminal() {
         return this == PUBLISHED
-                || this == FAILED;
+                || this == FAILED
+                || this == SUPPRESSED;
     }
 
     public boolean isPublishable() {

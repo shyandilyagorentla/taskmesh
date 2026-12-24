@@ -92,6 +92,39 @@ class DistributedExecutionClaimServiceTest {
     private DistributedAssignmentDispatchService dispatcher;
 
     @Autowired
+    private DistributedAssignmentIntentExpirationService expiration;
+
+    @Autowired
+    private DistributedAssignmentIntentObsolescenceService obsolescence;
+
+    @Autowired
+    private DistributedAssignmentOutboxRecoveryService outboxRecovery;
+
+    @Autowired
+    private DistributedExecutionLeaseRecoveryDiscoveryService leaseRecoveryDiscovery;
+
+    @Autowired
+    private DistributedExecutionLeaseRecoveryService leaseRecovery;
+
+    @Autowired
+    private DistributedWorkerResultDiscoveryService resultDiscovery;
+
+    @Autowired
+    private DistributedWorkerResultAuthorizationService resultAuthorization;
+
+    @Autowired
+    private DistributedWorkerResultApplicationService resultApplication;
+
+    @Autowired
+    private DistributedExecutionRetryService retryService;
+
+    @Autowired
+    private DistributedWorkerResultReconciliationService resultReconciliation;
+
+    @Autowired
+    private com.taskmesh.backend.event.OutboxClaimService outboxClaims;
+
+    @Autowired
     private DistributedDispatchEligibilityService dispatchEligibility;
 
     @Autowired
@@ -2348,6 +2381,9084 @@ class DistributedExecutionClaimServiceTest {
                 0,
                 offset,
                 codec.encode(event)
+        );
+    }
+
+
+    @Test
+    void shouldDiscoverOnlyExpiredOpenAssignmentIntents() {
+
+        Fixture expired = createFixture();
+
+        Fixture unexpired = createFixture();
+
+        Fixture obsolete = createFixture();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                expired.request().assignmentEventId()
+        );
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                obsolete.request().assignmentEventId()
+        );
+
+        AssignmentIntentTestFixtures.obsolete(
+                jdbc,
+                obsolete.request().assignmentEventId()
+        );
+
+        var candidates = expiration.discover(100);
+
+        assertEquals(1, candidates.size());
+
+        var candidate = candidates.getFirst();
+
+        assertEquals(
+                expired.request().assignmentEventId(),
+                candidate.eventId()
+        );
+
+        assertEquals(
+                expired.executionRowId(),
+                candidate.executionRowId()
+        );
+
+        assertEquals(
+                expired.jobId(),
+                candidate.jobId()
+        );
+
+        assertEquals(
+                expired.workerRegistryId(),
+                candidate.workerRegistryId()
+        );
+
+        assertEquals(
+                expired.request().workerInstanceId(),
+                candidate.workerInstanceId()
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.eventId()
+                )
+        );
+
+        assertFalse(
+                candidates.stream().anyMatch(item ->
+                        item.eventId().equals(
+                                unexpired.request()
+                                        .assignmentEventId()
+                        )
+                )
+        );
+    }
+
+    @Test
+    void shouldOrderExpiredIntentsAndRespectBatchLimit() {
+
+        Fixture first = createFixture();
+
+        Fixture second = createFixture();
+
+        UUID firstEvent =
+                first.request().assignmentEventId();
+
+        UUID secondEvent =
+                second.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                firstEvent
+        );
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                secondEvent
+        );
+
+        // Make the first intent deterministically older.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET created_at =
+                                created_at - interval '5 minutes',
+
+                            expires_at =
+                                expires_at - interval '5 minutes'
+
+                        WHERE event_id = ?
+                        """,
+
+                        firstEvent
+                )
+        );
+
+        var firstPage = expiration.discover(1);
+
+        assertEquals(1, firstPage.size());
+
+        assertEquals(
+                firstEvent,
+                firstPage.getFirst().eventId()
+        );
+
+        assertTrue(
+                expiration.expire(
+                        firstPage.getFirst()
+                )
+        );
+
+        var nextPage = expiration.discover(1);
+
+        assertEquals(1, nextPage.size());
+
+        assertEquals(
+                secondEvent,
+                nextPage.getFirst().eventId()
+        );
+
+        assertTrue(
+                expiration.expire(
+                        nextPage.getFirst()
+                )
+        );
+
+        assertTrue(
+                expiration.discover(100).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldRejectInvalidExpirationBatchSizes() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> expiration.discover(0)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> expiration.discover(-1)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> expiration.discover(101)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> expiration.discover(Integer.MAX_VALUE)
+        );
+    }
+
+    @Test
+    void shouldExpireExactIntentWithoutChangingOwnership() {
+
+        Fixture fixture = createFixture();
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        var candidate =
+                expiration.discover(100)
+                        .stream()
+                        .filter(item ->
+                                item.eventId().equals(event)
+                        )
+                        .findFirst()
+                        .orElseThrow();
+
+        assertTrue(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_assignment_intents
+
+                        WHERE event_id = ?
+                          AND status = 'EXPIRED'
+                          AND close_reason =
+                              'ASSIGNMENT_TIMEOUT'
+
+                          AND closed_at >= expires_at
+                          AND updated_at >= closed_at
+                          AND version = ?
+                        """,
+
+                        Long.class,
+
+                        event,
+                        candidate.version() + 1
+                )
+        );
+
+        // Closure must be idempotent.
+
+        assertFalse(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                candidate.version() + 1,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT version
+                        FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+
+                        Long.class,
+
+                        event
+                )
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+
+        assertEquals(
+                "PENDING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM worker_assignment_inbox
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+
+                        event
+                )
+        );
+
+        assertEquals(
+                "PUBLISHED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM outbox_events
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+
+                        event
+                )
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldRejectPrematureExpiration() {
+
+        Fixture fixture = createFixture();
+
+        var candidate =
+                expirationCandidate(fixture);
+
+        assertFalse(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.eventId()
+                )
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertUnclaimed(fixture, 0, 0L);
+    }
+
+    @Test
+    void shouldRejectStaleExpirationCandidateVersion() {
+
+        Fixture fixture = createFixture();
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        var stale =
+                expirationCandidate(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET version = version + 1
+
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertFalse(
+                expiration.expire(stale)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        var refreshed =
+                expirationCandidate(fixture);
+
+        assertEquals(
+                stale.version() + 1,
+                refreshed.version()
+        );
+
+        assertTrue(
+                expiration.expire(refreshed)
+        );
+    }
+
+    @Test
+    void shouldExpireIntentForRetiredWorkerIncarnation() {
+
+        Fixture fixture = createFixture();
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        var candidate =
+                expirationCandidate(fixture);
+
+        UUID replacement = UUID.randomUUID();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        replacement,
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertTrue(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                replacement,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT instance_id
+                        FROM workers
+                        WHERE id = ?
+                        """,
+
+                        UUID.class,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        assertEquals(0L, countLeases(fixture));
+    }
+
+    @Test
+    void shouldNeverExpireClaimedAssignmentIntent() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        // Assignment validity elapsed after the
+        // successful claim. Execution ownership is
+        // still governed by its own lease.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET expires_at =
+                            closed_at + interval '1 microsecond'
+
+                        WHERE event_id = ?
+                          AND status = 'CLAIMED'
+                        """,
+
+                        event
+                )
+        );
+
+        var candidate =
+                expirationCandidate(fixture);
+
+        assertFalse(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertTrue(
+                expiration.discover(100)
+                        .stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(event)
+                        )
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isPresent()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+    }
+
+    @Test
+    void shouldRejectMismatchedExpirationIdentity() {
+
+        Fixture fixture = createFixture();
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        var actual =
+                expirationCandidate(fixture);
+
+        var incorrect =
+                new DistributedAssignmentIntentExpirationService
+                        .Candidate(
+                                actual.eventId(),
+                                actual.executionRowId(),
+                                actual.jobId(),
+                                actual.workerRegistryId(),
+                                UUID.randomUUID(),
+                                actual.expiresAt(),
+                                actual.version()
+                        );
+
+        assertFalse(
+                expiration.expire(incorrect)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertTrue(
+                expiration.expire(actual)
+        );
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+    }
+
+    private DistributedAssignmentIntentExpirationService.Candidate
+    expirationCandidate(Fixture fixture) {
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        return jdbc.queryForObject(
+                """
+                SELECT
+                    event_id,
+                    execution_row_id,
+                    worker_registry_id,
+                    worker_instance_id,
+                    expires_at,
+                    version
+
+                FROM execution_assignment_intents
+
+                WHERE event_id = ?
+                """,
+
+                (rs, rowNumber) ->
+                        new DistributedAssignmentIntentExpirationService
+                                .Candidate(
+                                        rs.getObject(
+                                                "event_id",
+                                                UUID.class
+                                        ),
+
+                                        rs.getLong(
+                                                "execution_row_id"
+                                        ),
+
+                                        fixture.jobId(),
+
+                                        rs.getLong(
+                                                "worker_registry_id"
+                                        ),
+
+                                        rs.getObject(
+                                                "worker_instance_id",
+                                                UUID.class
+                                        ),
+
+                                        rs.getObject(
+                                                "expires_at",
+                                                OffsetDateTime.class
+                                        ),
+
+                                        rs.getLong("version")
+                                ),
+
+                event
+        );
+    }
+
+
+    @Test
+    void shouldNotObsoleteHealthyIntentDuringTemporaryCapacityExhaustion() {
+
+        Fixture fixture = createFixture();
+
+        // No live Redis presence has been published.
+
+        assertTrue(
+                obsolescence.discover(100).isEmpty()
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET active_jobs = max_concurrent_jobs
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertTrue(
+                obsolescence.discover(100).isEmpty()
+        );
+
+        var candidate = obsoleteSnapshot(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_NOT_ELIGIBLE
+        );
+
+        // A supplied reason cannot authorize closure
+        // without a current durable invalidation.
+
+        assertFalse(
+                obsolescence.close(candidate)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.eventId()
+                )
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertEquals(2, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+        assertEquals(0L, countLeases(fixture));
+    }
+
+    @Test
+    void shouldCloseObsoleteIntentForReplacedWorkerIncarnation() {
+
+        Fixture fixture = createFixture();
+
+        UUID replacementInstance = UUID.randomUUID();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        replacementInstance,
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_INSTANCE_CHANGED
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        var replacementRequest =
+                new DistributedDispatchEligibilityService
+                        .DispatchRequest(
+                                fixture.executionRowId(),
+                                fixture.executionId(),
+                                fixture.jobId(),
+                                JobType.SIMULATION,
+                                0L,
+                                fixture.request().workerId(),
+                                replacementInstance
+                        );
+
+        var dispatched = dispatcher.dispatch(
+                replacementRequest
+        ).orElseThrow();
+
+        assertNotEquals(
+                fixture.request().assignmentEventId(),
+                dispatched.event().eventId()
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        dispatched.event().eventId()
+                )
+        );
+
+        assertFalse(isDiscoverable(fixture));
+        assertEquals(0, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldCloseIntentForIneligibleWorkerStatus() {
+
+        Fixture fixture = createFixture();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET status = 'OFFLINE',
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_NOT_ELIGIBLE
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertTrue(
+                dispatcher.dispatch(
+                        dispatchRequestFor(fixture)
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldCloseIntentAfterWorkerCapabilityChanges() {
+
+        Fixture fixture = createFixture();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET supported_job_types =
+                                '["CHECKSUM"]'::jsonb,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_CAPABILITY_CHANGED
+        );
+
+        assertTrue(
+                dispatcher.dispatch(
+                        dispatchRequestFor(fixture)
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldCloseIntentWhenParentJobIsPaused() {
+
+        Fixture fixture = createFixture();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE jobs
+
+                        SET status = 'PAUSED',
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.jobId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.JOB_NOT_ACTIVE
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertEquals(
+                "QUEUED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    @Test
+    void shouldCloseIntentForCancelledExecution() {
+
+        Fixture fixture = createFixture();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET status = 'CANCELLED',
+
+                            completed_at =
+                                clock_timestamp(),
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.EXECUTION_NOT_QUEUED
+        );
+
+        assertEquals(
+                "CANCELLED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+                        fixture.executionRowId()
+                )
+        );
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    @Test
+    void shouldCloseIntentWhenExecutionVersionChanges() {
+
+        Fixture fixture = createFixture();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.EXECUTION_VERSION_CHANGED
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        // The previous expected execution version
+        // cannot authorize a replacement dispatch.
+
+        assertTrue(
+                dispatcher.dispatch(
+                        dispatchRequestFor(fixture)
+                ).isEmpty()
+        );
+
+        var refreshedRequest =
+                new DistributedDispatchEligibilityService
+                        .DispatchRequest(
+                                fixture.executionRowId(),
+                                fixture.executionId(),
+                                fixture.jobId(),
+                                JobType.SIMULATION,
+                                1L,
+                                fixture.request().workerId(),
+                                fixture.request().workerInstanceId()
+                        );
+
+        assertTrue(
+                dispatcher.dispatch(refreshedRequest)
+                        .isPresent()
+        );
+    }
+
+    @Test
+    void shouldCloseIntentForMismatchedExecutionJobType() {
+
+        Fixture fixture = createFixture();
+
+        // Deliberately simulate inconsistent durable
+        // metadata without advancing the version.
+        // The type check must independently fail closed.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET job_type = 'CHECKSUM'
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.EXECUTION_TYPE_CHANGED
+        );
+    }
+
+    @Test
+    void shouldCloseIntentWhenAttemptAllowanceIsExhausted() {
+
+        Fixture fixture = createFixture();
+
+        // Controlled synthetic fixture to isolate
+        // the attempt allowance predicate.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET attempt_count = max_retries + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.ATTEMPTS_EXHAUSTED
+        );
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    @Test
+    void shouldLeaveExpiredAndClaimedIntentsToTheirOwnLifecycles() {
+
+        Fixture expired = createFixture();
+
+        Fixture claimed = createClaimedFixture();
+
+        UUID expiredEvent =
+                expired.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                expiredEvent
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET status = 'OFFLINE'
+
+                        WHERE id = ?
+                        """,
+
+                        expired.workerRegistryId()
+                )
+        );
+
+        assertTrue(
+                obsolescence.discover(100).isEmpty()
+        );
+
+        var expiredCandidate = obsoleteSnapshot(
+                expired,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_NOT_ELIGIBLE
+        );
+
+        assertFalse(
+                obsolescence.close(expiredCandidate)
+        );
+
+        var claimedCandidate = obsoleteSnapshot(
+                claimed,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.EXECUTION_NOT_QUEUED
+        );
+
+        assertFalse(
+                obsolescence.close(claimedCandidate)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        expiredEvent
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        claimed.request().assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        claimed.request()
+                ).isPresent()
+        );
+
+        assertTrue(
+                expiration.expire(
+                        expirationCandidate(expired)
+                )
+        );
+    }
+
+    @Test
+    void shouldRevalidateObsolescenceAfterParentJobRecovers() {
+
+        Fixture fixture = createFixture();
+
+        jdbc.update(
+                """
+                UPDATE jobs
+                SET status = 'PAUSED'
+                WHERE id = ?
+                """,
+
+                fixture.jobId()
+        );
+
+        var candidate =
+                findObsoleteCandidate(fixture);
+
+        assertEquals(
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.JOB_NOT_ACTIVE,
+
+                candidate.reason()
+        );
+
+        // Restore eligibility after discovery.
+
+        jdbc.update(
+                """
+                UPDATE jobs
+
+                SET status = 'ACTIVE',
+                    version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.jobId()
+        );
+
+        assertFalse(
+                obsolescence.close(candidate)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.eventId()
+                )
+        );
+
+        assertTrue(
+                obsolescence.discover(100).isEmpty()
+        );
+
+        publish(fixture, true);
+
+        assertTrue(
+                claims.claim(
+                        fixture.request()
+                ).isPresent()
+        );
+    }
+
+    @Test
+    void shouldRejectStaleObsoleteCandidateIdentityAndVersion() {
+
+        Fixture fixture = createFixture();
+
+        jdbc.update(
+                """
+                UPDATE workers
+                SET status = 'OFFLINE'
+                WHERE id = ?
+                """,
+
+                fixture.workerRegistryId()
+        );
+
+        var stale =
+                findObsoleteCandidate(fixture);
+
+        jdbc.update(
+                """
+                UPDATE execution_assignment_intents
+
+                SET version = version + 1
+
+                WHERE event_id = ?
+                """,
+
+                stale.eventId()
+        );
+
+        assertFalse(
+                obsolescence.close(stale)
+        );
+
+        var refreshed =
+                findObsoleteCandidate(fixture);
+
+        var incorrect =
+                new DistributedAssignmentIntentObsolescenceService
+                        .Candidate(
+                                refreshed.eventId(),
+                                refreshed.executionRowId(),
+                                refreshed.jobId(),
+                                refreshed.workerRegistryId(),
+                                UUID.randomUUID(),
+                                refreshed.expiresAt(),
+                                refreshed.version(),
+                                refreshed.reason()
+                        );
+
+        assertFalse(
+                obsolescence.close(incorrect)
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_NOT_ELIGIBLE
+        );
+    }
+
+    @Test
+    void shouldBoundObsoleteDiscoveryAndRecomputeClosureReason() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> obsolescence.discover(0)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> obsolescence.discover(101)
+        );
+
+        Fixture first = createFixture();
+
+        Fixture second = createFixture();
+
+        jdbc.update(
+                """
+                UPDATE workers
+
+                SET status = 'OFFLINE'
+
+                WHERE id IN (?, ?)
+                """,
+
+                first.workerRegistryId(),
+                second.workerRegistryId()
+        );
+
+        jdbc.update(
+                """
+                UPDATE execution_assignment_intents
+
+                SET expires_at =
+                    created_at + interval '120 seconds'
+
+                WHERE event_id = ?
+                """,
+
+                first.request().assignmentEventId()
+        );
+
+        var page = obsolescence.discover(1);
+
+        assertEquals(1, page.size());
+
+        var candidate = page.getFirst();
+
+        assertEquals(
+                first.request().assignmentEventId(),
+                candidate.eventId()
+        );
+
+        assertEquals(
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.WORKER_NOT_ELIGIBLE,
+
+                candidate.reason()
+        );
+
+        // Introduce a higher-priority durable
+        // invalidation after candidate discovery.
+
+        jdbc.update(
+                """
+                UPDATE workers
+
+                SET instance_id = ?
+
+                WHERE id = ?
+                """,
+
+                UUID.randomUUID(),
+                first.workerRegistryId()
+        );
+
+        assertTrue(
+                obsolescence.close(candidate)
+        );
+
+        assertEquals(
+                "WORKER_INSTANCE_CHANGED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT close_reason
+
+                        FROM execution_assignment_intents
+
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+                        candidate.eventId()
+                )
+        );
+
+        var remaining =
+                obsolescence.discover(1);
+
+        assertEquals(1, remaining.size());
+
+        assertEquals(
+                second.request().assignmentEventId(),
+                remaining.getFirst().eventId()
+        );
+
+        assertTrue(
+                obsolescence.close(
+                        remaining.getFirst()
+                )
+        );
+
+        assertTrue(
+                obsolescence.discover(100).isEmpty()
+        );
+    }
+
+    private DistributedAssignmentIntentObsolescenceService.Candidate
+    findObsoleteCandidate(Fixture fixture) {
+
+        return obsolescence.discover(100)
+                .stream()
+                .filter(candidate ->
+                        candidate.eventId().equals(
+                                fixture.request()
+                                        .assignmentEventId()
+                        )
+                )
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private DistributedAssignmentIntentObsolescenceService.Candidate
+    obsoleteSnapshot(
+
+            Fixture fixture,
+
+            DistributedAssignmentIntentObsolescenceService.Reason
+                    reason
+    ) {
+
+        var snapshot =
+                expirationCandidate(fixture);
+
+        return new DistributedAssignmentIntentObsolescenceService
+                .Candidate(
+                        snapshot.eventId(),
+                        snapshot.executionRowId(),
+                        snapshot.jobId(),
+                        snapshot.workerRegistryId(),
+                        snapshot.workerInstanceId(),
+                        snapshot.expiresAt(),
+                        snapshot.version(),
+                        reason
+                );
+    }
+
+    private void assertObsoleteClosure(
+
+            Fixture fixture,
+
+            DistributedAssignmentIntentObsolescenceService.Reason
+                    reason
+    ) {
+
+        var candidate =
+                findObsoleteCandidate(fixture);
+
+        assertEquals(
+                reason,
+                candidate.reason()
+        );
+
+        assertTrue(
+                obsolescence.close(candidate)
+        );
+
+        assertEquals(
+                "OBSOLETE",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.eventId()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_assignment_intents
+
+                        WHERE event_id = ?
+                          AND status = 'OBSOLETE'
+                          AND close_reason = ?
+                          AND closed_at >= created_at
+                          AND closed_at < expires_at
+                          AND updated_at >= closed_at
+                          AND version = ?
+                        """,
+
+                        Long.class,
+
+                        candidate.eventId(),
+                        reason.name(),
+                        candidate.version() + 1
+                )
+        );
+
+        // Repeated closure must be harmless.
+
+        assertFalse(
+                obsolescence.close(candidate)
+        );
+
+        assertEquals(0L, countAttempts(fixture));
+        assertEquals(0L, countLeases(fixture));
+        assertEquals(0L, countAudits(fixture));
+        assertEquals(0L, countOutboxEvents(fixture));
+
+        // Receipt and publication history must
+        // remain intact for subsequent recovery.
+
+        assertEquals(
+                "PENDING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM worker_assignment_inbox
+
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+                        candidate.eventId()
+                )
+        );
+
+        assertEquals(
+                "PUBLISHED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM outbox_events
+
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+                        candidate.eventId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldSuppressPendingPublicationForExpiredAssignment() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(event);
+
+        closeExpiredAssignment(fixture);
+
+        var before = outboxSnapshot(event);
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertSuppressed(
+                event,
+                "ASSIGNMENT_EXPIRED"
+        );
+
+        var after = outboxSnapshot(event);
+
+        assertEquals(
+                before.get("publish_attempts"),
+                after.get("publish_attempts")
+        );
+
+        assertEquals(
+                before.get("payload"),
+                after.get("payload")
+        );
+
+        assertEquals(
+                ((Number) before.get("version")).longValue() + 1,
+
+                ((Number) after.get("version")).longValue()
+        );
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                after,
+                outboxSnapshot(event)
+        );
+
+        assertUnclaimed(fixture, 0, 0L);
+    }
+
+    @Test
+    void shouldSuppressFailedObsoletePublicationWithoutLosingError() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(event);
+
+        jdbc.update(
+                """
+                UPDATE outbox_events
+
+                SET status = 'FAILED',
+
+                    publish_attempts =
+                        max_publish_attempts,
+
+                    last_error =
+                        'CONTROLLED_PUBLICATION_FAILURE'
+
+                WHERE event_id = ?
+                """,
+
+                event
+        );
+
+        jdbc.update(
+                """
+                UPDATE workers
+
+                SET status = 'OFFLINE'
+
+                WHERE id = ?
+                """,
+
+                fixture.workerRegistryId()
+        );
+
+        assertTrue(
+                obsolescence.close(
+                        findObsoleteCandidate(fixture)
+                )
+        );
+
+        var before = outboxSnapshot(event);
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertSuppressed(
+                event,
+                "ASSIGNMENT_OBSOLETE"
+        );
+
+        var after = outboxSnapshot(event);
+
+        assertEquals(
+                before.get("publish_attempts"),
+                after.get("publish_attempts")
+        );
+
+        assertEquals(
+                "CONTROLLED_PUBLICATION_FAILURE",
+                after.get("last_error")
+        );
+
+        assertEquals(
+                before.get("payload"),
+                after.get("payload")
+        );
+
+        assertEquals(0, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldPreservePublishedAssignmentHistory() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        closeExpiredAssignment(fixture);
+
+        var before = outboxSnapshot(event);
+
+        assertEquals(
+                "PUBLISHED",
+                before.get("status")
+        );
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                before,
+                outboxSnapshot(event)
+        );
+    }
+
+    @Test
+    void shouldNotSuppressOpenOrClaimedAssignments() {
+
+        Fixture open = createFixture();
+
+        Fixture claimed = createClaimedFixture();
+
+        UUID openEvent =
+                open.request().assignmentEventId();
+
+        UUID claimedEvent =
+                claimed.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(openEvent);
+
+        makeAssignmentPublicationPending(claimedEvent);
+
+        var openBefore = outboxSnapshot(openEvent);
+
+        var claimedBefore = outboxSnapshot(claimedEvent);
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                openBefore,
+                outboxSnapshot(openEvent)
+        );
+
+        assertEquals(
+                claimedBefore,
+                outboxSnapshot(claimedEvent)
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        claimed.request()
+                ).isPresent()
+        );
+    }
+
+    @Test
+    void shouldWaitForLivePublisherClaimBeforeSuppression() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(event);
+
+        var publication = outboxClaims.claim(
+                "test-assignment-publisher",
+                100,
+                120
+        ).stream()
+                .filter(item ->
+                        item.eventId().equals(event)
+                )
+                .findFirst()
+                .orElseThrow();
+
+        closeExpiredAssignment(fixture);
+
+        var before = outboxSnapshot(event);
+
+        assertEquals(
+                "PROCESSING",
+                before.get("status")
+        );
+
+        assertEquals(
+                publication.claimToken(),
+                before.get("claim_token")
+        );
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                before,
+                outboxSnapshot(event)
+        );
+    }
+
+    @Test
+    void shouldSuppressExpiredPublisherClaimAndClearClaimMetadata() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(event);
+
+        var publication = outboxClaims.claim(
+                "test-assignment-publisher",
+                100,
+                120
+        ).stream()
+                .filter(item ->
+                        item.eventId().equals(event)
+                )
+                .findFirst()
+                .orElseThrow();
+
+        closeExpiredAssignment(fixture);
+
+        jdbc.update(
+                """
+                UPDATE outbox_events
+
+                SET claimed_at =
+                        clock_timestamp() - interval '120 seconds',
+
+                    claim_expires_at =
+                        clock_timestamp() - interval '60 seconds'
+
+                WHERE event_id = ?
+                """,
+
+                event
+        );
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertSuppressed(
+                event,
+                "ASSIGNMENT_EXPIRED"
+        );
+
+        var after = outboxSnapshot(event);
+
+        assertEquals(
+                publication.publishAttempts(),
+
+                ((Number) after.get("publish_attempts")).intValue()
+        );
+
+        assertNull(after.get("claimed_by"));
+
+        assertNull(after.get("claim_token"));
+
+        assertNull(after.get("claimed_at"));
+
+        assertNull(after.get("claim_expires_at"));
+
+        assertTrue(
+                outboxClaims.claim(
+                        "test-replacement-publisher",
+                        100,
+                        120
+                ).stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(event)
+                        )
+        );
+    }
+
+    @Test
+    void shouldPreventPublicationOfExpiredButUnclosedAssignment() {
+
+        Fixture fixture = createFixture();
+
+        UUID event = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(event);
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        assertTrue(
+                outboxClaims.claim(
+                        "test-assignment-publisher",
+                        100,
+                        120
+                ).stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(event)
+                        )
+        );
+
+        // Expiration alone does not authorize suppression.
+        // The assignment must first be explicitly closed.
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                "PENDING",
+                outboxSnapshot(event).get("status")
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertTrue(
+                expiration.expire(
+                        expirationCandidate(fixture)
+                )
+        );
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertSuppressed(
+                event,
+                "ASSIGNMENT_EXPIRED"
+        );
+    }
+
+    @Test
+    void shouldUnblockReplacementPublicationAfterSuppression() {
+
+        Fixture fixture = createFixture();
+
+        UUID oldEvent = fixture.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(oldEvent);
+
+        closeExpiredAssignment(fixture);
+
+        var replacement = dispatcher.dispatch(
+                dispatchRequestFor(fixture)
+        ).orElseThrow();
+
+        UUID newEvent = replacement.event().eventId();
+
+        assertNotEquals(oldEvent, newEvent);
+
+        // The old assignment is ineligible for publication.
+        // However, it still blocks later aggregate events
+        // until the outbox record is explicitly suppressed.
+
+        var blocked = outboxClaims.claim(
+                "test-assignment-publisher",
+                100,
+                120
+        );
+
+        assertTrue(
+                blocked.stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(oldEvent)
+                                        || item.eventId().equals(newEvent)
+                        )
+        );
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertSuppressed(
+                oldEvent,
+                "ASSIGNMENT_EXPIRED"
+        );
+
+        var accepted = outboxClaims.claim(
+                "test-assignment-publisher",
+                100,
+                120
+        );
+
+        assertTrue(
+                accepted.stream()
+                        .anyMatch(item ->
+                                item.eventId().equals(newEvent)
+                        )
+        );
+
+        assertTrue(
+                accepted.stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(oldEvent)
+                        )
+        );
+
+        assertEquals(
+                "PROCESSING",
+                outboxSnapshot(newEvent).get("status")
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        newEvent
+                )
+        );
+    }
+
+    @Test
+    void shouldPreserveFailureBarrierForOrdinaryLifecycleEvents() {
+
+        Fixture fixture = createFixture();
+
+        UUID earlier = fixture.request().assignmentEventId();
+
+        /*
+         * Synthetic outbox fixture for isolating
+         * the ordinary aggregate ordering predicate.
+         *
+         * No event is sent to Kafka.
+         */
+
+        jdbc.update(
+                """
+                DELETE FROM execution_assignment_intents
+                WHERE event_id = ?
+                """,
+
+                earlier
+        );
+
+        makeAssignmentPublicationPending(earlier);
+
+        jdbc.update(
+                """
+                UPDATE outbox_events
+
+                SET event_type = 'EXECUTION_STARTED',
+
+                    status = 'FAILED',
+
+                    publish_attempts =
+                        max_publish_attempts,
+
+                    last_error =
+                        'CONTROLLED_LIFECYCLE_FAILURE'
+
+                WHERE event_id = ?
+                """,
+
+                earlier
+        );
+
+        var replacement = dispatcher.dispatch(
+                dispatchRequestFor(fixture)
+        ).orElseThrow();
+
+        UUID later = replacement.event().eventId();
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+
+        assertEquals(
+                "FAILED",
+                outboxSnapshot(earlier).get("status")
+        );
+
+        assertTrue(
+                outboxClaims.claim(
+                        "test-assignment-publisher",
+                        100,
+                        120
+                ).stream()
+                        .noneMatch(item ->
+                                item.eventId().equals(later)
+                        )
+        );
+
+        assertEquals(
+                "PENDING",
+                outboxSnapshot(later).get("status")
+        );
+    }
+
+    @Test
+    void shouldRecoverClosedPublicationsInBoundedBatches() {
+
+        Fixture first = createFixture();
+
+        Fixture second = createFixture();
+
+        UUID firstEvent =
+                first.request().assignmentEventId();
+
+        UUID secondEvent =
+                second.request().assignmentEventId();
+
+        makeAssignmentPublicationPending(firstEvent);
+
+        makeAssignmentPublicationPending(secondEvent);
+
+        closeExpiredAssignment(first);
+
+        closeExpiredAssignment(second);
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(1)
+        );
+
+        assertSuppressed(
+                firstEvent,
+                "ASSIGNMENT_EXPIRED"
+        );
+
+        assertEquals(
+                "PENDING",
+                outboxSnapshot(secondEvent).get("status")
+        );
+
+        assertEquals(
+                1,
+                outboxRecovery.suppressClosedAssignments(1)
+        );
+
+        assertSuppressed(
+                secondEvent,
+                "ASSIGNMENT_EXPIRED"
+        );
+
+        assertEquals(
+                0,
+                outboxRecovery.suppressClosedAssignments(100)
+        );
+    }
+
+    @Test
+    void shouldRejectInvalidOutboxRecoveryBatchSizes() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> outboxRecovery
+                        .suppressClosedAssignments(0)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> outboxRecovery
+                        .suppressClosedAssignments(-1)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> outboxRecovery
+                        .suppressClosedAssignments(101)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> outboxRecovery
+                        .suppressClosedAssignments(
+                                Integer.MAX_VALUE
+                        )
+        );
+    }
+
+    private void closeExpiredAssignment(Fixture fixture) {
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                fixture.request().assignmentEventId()
+        );
+
+        assertTrue(
+                expiration.expire(
+                        expirationCandidate(fixture)
+                )
+        );
+    }
+
+    private void makeAssignmentPublicationPending(
+            UUID event
+    ) {
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE outbox_events
+
+                        SET status = 'PENDING',
+
+                            published_at = NULL,
+
+                            kafka_partition = NULL,
+
+                            kafka_offset = NULL,
+
+                            next_attempt_at =
+                                clock_timestamp(),
+
+                            publish_attempts = 0
+
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+    }
+
+    private Map<String, Object> outboxSnapshot(
+            UUID event
+    ) {
+
+        return jdbc.queryForMap(
+                """
+                SELECT *
+
+                FROM outbox_events
+
+                WHERE event_id = ?
+                """,
+
+                event
+        );
+    }
+
+    private void assertSuppressed(
+            UUID event,
+            String reason
+    ) {
+
+        var snapshot = outboxSnapshot(event);
+
+        assertEquals(
+                "SUPPRESSED",
+                snapshot.get("status")
+        );
+
+        assertEquals(
+                reason,
+                snapshot.get("suppression_reason")
+        );
+
+        assertNotNull(
+                snapshot.get("suppressed_at")
+        );
+
+        assertNull(snapshot.get("published_at"));
+
+        assertNull(snapshot.get("kafka_partition"));
+
+        assertNull(snapshot.get("kafka_offset"));
+
+        assertNull(snapshot.get("claimed_by"));
+
+        assertNull(snapshot.get("claim_token"));
+
+        assertNull(snapshot.get("claimed_at"));
+
+        assertNull(snapshot.get("claim_expires_at"));
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE event_id = ?
+
+                          AND status = 'SUPPRESSED'
+
+                          AND suppressed_at >= created_at
+
+                          AND updated_at >= suppressed_at
+                        """,
+
+                        Long.class,
+                        event
+                )
+        );
+    }
+
+
+    @Test
+    void shouldDiscoverExactExpiredDistributedOwnership() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var candidates =
+                leaseRecoveryDiscovery.discover(100);
+
+        assertEquals(1, candidates.size());
+
+        var candidate = candidates.getFirst();
+
+        assertEquals(
+                fixture.executionRowId(),
+                candidate.executionRowId()
+        );
+
+        assertEquals(
+                fixture.executionId(),
+                candidate.executionId()
+        );
+
+        assertEquals(
+                fixture.jobId(),
+                candidate.jobId()
+        );
+
+        assertEquals(
+                fixture.workerRegistryId(),
+                candidate.workerRegistryId()
+        );
+
+        assertEquals(
+                fixture.request().workerInstanceId(),
+                candidate.workerInstanceId()
+        );
+
+        assertEquals(
+                fixture.request().assignmentEventId(),
+                candidate.assignmentEventId()
+        );
+
+        assertEquals("RUNNING", candidate.executionStatus());
+
+        assertEquals(1L, candidate.executionVersion());
+
+        assertEquals(1, candidate.attemptNumber());
+
+        assertEquals(1L, candidate.fencingToken());
+
+        assertEquals(1, candidate.workerActiveJobs());
+
+        assertTrue(
+                candidate.workerIncarnationMatches()
+        );
+
+        assertNotNull(candidate.attemptId());
+
+        assertNotNull(candidate.leaseId());
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        WHERE a.id = ?
+                          AND a.attempt_id = ?
+                          AND a.version = ?
+
+                          AND l.id = ?
+                          AND l.lease_id = ?
+                          AND l.version = ?
+
+                          AND l.expires_at <=
+                              clock_timestamp()
+                        """,
+
+                        Long.class,
+
+                        candidate.attemptRowId(),
+                        candidate.attemptId(),
+                        candidate.attemptVersion(),
+
+                        candidate.leaseRowId(),
+                        candidate.leaseId(),
+                        candidate.leaseVersion()
+                )
+        );
+
+        // Discovery must not release capacity,
+        // abandon attempts or close leases.
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                "RUNNING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM execution_attempts
+                        WHERE execution_id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                "ACTIVE",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM execution_leases
+                        WHERE execution_id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.assignmentEventId()
+                )
+        );
+
+        assertEquals(1L, countAudits(fixture));
+        assertEquals(1L, countOutboxEvents(fixture));
+
+        assertEquals(
+                candidates,
+                leaseRecoveryDiscovery.discover(100)
+        );
+    }
+
+    @Test
+    void shouldPreserveOwnershipDuringResultReportingGracePeriod() {
+
+        Fixture fixture = createClaimedFixture();
+
+        // Timeout is 300 seconds.
+        // Lease duration is 330 seconds.
+        //
+        // Execution deadline elapsed, but the
+        // result-reporting lease remains valid.
+
+        shiftOwnershipTime(fixture, 310, 330);
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+        assertEquals(1L, countLeases(fixture));
+    }
+
+    @Test
+    void shouldOrderExpiredLeasesAndRespectRecoveryBatchSize() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second = createClaimedFixture();
+
+        Fixture live = createClaimedFixture();
+
+        shiftOwnershipTime(first, 600, 330);
+
+        shiftOwnershipTime(second, 400, 330);
+
+        var firstPage =
+                leaseRecoveryDiscovery.discover(1);
+
+        assertEquals(1, firstPage.size());
+
+        assertEquals(
+                first.executionRowId(),
+                firstPage.getFirst().executionRowId()
+        );
+
+        var fullPage =
+                leaseRecoveryDiscovery.discover(100);
+
+        assertEquals(2, fullPage.size());
+
+        assertEquals(
+                first.executionRowId(),
+                fullPage.get(0).executionRowId()
+        );
+
+        assertEquals(
+                second.executionRowId(),
+                fullPage.get(1).executionRowId()
+        );
+
+        assertTrue(
+                fullPage.stream().noneMatch(candidate ->
+                        candidate.executionRowId()
+                                == live.executionRowId()
+                )
+        );
+    }
+
+    @Test
+    void shouldExcludeReleasedAndRevokedExecutionLeases() {
+
+        Fixture released = createClaimedFixture();
+
+        Fixture revoked = createClaimedFixture();
+
+        shiftOwnershipTime(released, 400, 330);
+
+        shiftOwnershipTime(revoked, 400, 330);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET status = 'RELEASED',
+
+                            released_at =
+                                clock_timestamp(),
+
+                            release_reason =
+                                'CONTROLLED_TEST_RELEASE'
+
+                        WHERE execution_id = ?
+                        """,
+
+                        released.executionRowId()
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET status = 'REVOKED',
+
+                            released_at =
+                                clock_timestamp(),
+
+                            release_reason =
+                                'CONTROLLED_TEST_REVOCATION'
+
+                        WHERE execution_id = ?
+                        """,
+
+                        revoked.executionRowId()
+                )
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+    }
+
+    @Test
+    void shouldExcludeExpiredOwnershipWithDurableResultReceipt() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        assertEquals(
+                1,
+                leaseRecoveryDiscovery.discover(100).size()
+        );
+
+        // Controlled receipt fixture isolates
+        // recovery discovery's result inbox guard.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        INSERT INTO worker_result_inbox (
+                            report_id,
+                            assignment_event_id,
+                            attempt_id,
+                            execution_row_id,
+                            worker_registry_id,
+                            worker_instance_id,
+                            fencing_token,
+                            execution_version,
+                            started_at,
+                            finished_at,
+                            reported_status,
+                            result_payload
+                        )
+
+                        SELECT
+                            ?,
+                            a.assignment_event_id,
+                            a.id,
+                            a.execution_id,
+                            a.worker_id,
+                            a.worker_instance_id,
+                            a.fencing_token,
+                            e.version,
+                            a.started_at,
+                            a.started_at,
+                            'SUCCEEDED',
+                            '{}'::jsonb
+
+                        FROM execution_attempts a
+
+                        JOIN job_executions e
+                            ON e.id = a.execution_id
+
+                        WHERE a.execution_id = ?
+                        """,
+
+                        UUID.randomUUID(),
+                        fixture.executionRowId()
+                )
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE execution_row_id = ?
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    @Test
+    void shouldExcludeExpiredOwnershipWithoutClaimedAuthorization() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        assertEquals(
+                1,
+                leaseRecoveryDiscovery.discover(100).size()
+        );
+
+        // Synthetic inconsistent ownership fixture
+        // to verify fail-closed authorization.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET status = 'OPEN',
+
+                            closed_at = NULL,
+
+                            close_reason = NULL,
+
+                            version = version + 1
+
+                        WHERE event_id = ?
+                        """,
+
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+        assertEquals(1L, countAttempts(fixture));
+    }
+
+    @Test
+    void shouldExposeRetiredWorkerIncarnationForRecoveryRevalidation() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        UUID replacement = UUID.randomUUID();
+
+        // Synthetic incarnation inconsistency.
+        // The discovery service must expose it,
+        // not release capacity belonging to the
+        // replacement worker.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        replacement,
+                        fixture.workerRegistryId()
+                )
+        );
+
+        var candidates =
+                leaseRecoveryDiscovery.discover(100);
+
+        assertEquals(1, candidates.size());
+
+        var candidate = candidates.getFirst();
+
+        assertFalse(
+                candidate.workerIncarnationMatches()
+        );
+
+        assertEquals(
+                replacement,
+                candidate.currentWorkerInstanceId()
+        );
+
+        assertEquals(
+                fixture.request().workerInstanceId(),
+                candidate.workerInstanceId()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldRejectInvalidLeaseRecoveryDiscoveryBatchSizes() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> leaseRecoveryDiscovery.discover(0)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> leaseRecoveryDiscovery.discover(-1)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> leaseRecoveryDiscovery.discover(101)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> leaseRecoveryDiscovery.discover(
+                        Integer.MAX_VALUE
+                )
+        );
+    }
+
+
+    @Test
+    void shouldAtomicallyRecoverExpiredDistributedOwnership() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertTrue(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertRecoveredOwnership(
+                fixture,
+
+                candidate,
+
+                "TIMED_OUT",
+
+                "EXECUTION_TIMED_OUT"
+        );
+
+        // Duplicate recovery cannot decrement
+        // worker capacity a second time.
+
+        assertFalse(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+
+        assertRecoveryLifecycleTotals(fixture);
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldDeadLetterExpiredOwnershipWithNoRemainingAttempts() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET max_retries = 0
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertTrue(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertRecoveredOwnership(
+                fixture,
+
+                candidate,
+
+                "DEAD_LETTER",
+
+                "EXECUTION_DEAD_LETTERED"
+        );
+    }
+
+    @Test
+    void shouldFinalizeCancellationWhenOwnershipLeaseExpires() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET status = 'CANCEL_REQUESTED',
+
+                            cancellation_requested_at =
+                                clock_timestamp(),
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertEquals(
+                "CANCEL_REQUESTED",
+                candidate.executionStatus()
+        );
+
+        assertTrue(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertRecoveredOwnership(
+                fixture,
+
+                candidate,
+
+                "CANCELLED",
+
+                "EXECUTION_CANCELLED"
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND cancellation_requested_at
+                              IS NOT NULL
+
+                          AND completed_at >=
+                              cancellation_requested_at
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectRecoveryAfterLeaseRenewal() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var stale =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET renewed_at =
+                                clock_timestamp(),
+
+                            expires_at =
+                                clock_timestamp()
+                                + interval '120 seconds',
+
+                            renewal_count =
+                                renewal_count + 1,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        stale.leaseRowId()
+                )
+        );
+
+        assertFalse(
+                leaseRecovery.recover(stale)
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+    }
+
+    @Test
+    void shouldRejectStaleAttemptRecoveryGeneration() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var stale =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_attempts
+
+                        SET version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        stale.attemptRowId()
+                )
+        );
+
+        assertFalse(
+                leaseRecovery.recover(stale)
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        var refreshed =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertEquals(
+                stale.attemptVersion() + 1,
+
+                refreshed.attemptVersion()
+        );
+
+        assertTrue(
+                leaseRecovery.recover(refreshed)
+        );
+
+        assertRecoveredOwnership(
+                fixture,
+
+                refreshed,
+
+                "TIMED_OUT",
+
+                "EXECUTION_TIMED_OUT"
+        );
+    }
+
+    @Test
+    void shouldPreserveResultReceivedAfterRecoveryDiscovery() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        /*
+         * Controlled durable result fixture.
+         *
+         * Models a result becoming visible after
+         * discovery but before ownership recovery.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        INSERT INTO worker_result_inbox (
+                            report_id,
+                            assignment_event_id,
+                            attempt_id,
+                            execution_row_id,
+                            worker_registry_id,
+                            worker_instance_id,
+                            fencing_token,
+                            execution_version,
+                            started_at,
+                            finished_at,
+                            reported_status,
+                            result_payload
+                        )
+
+                        SELECT
+                            ?,
+                            a.assignment_event_id,
+                            a.id,
+                            a.execution_id,
+                            a.worker_id,
+                            a.worker_instance_id,
+                            a.fencing_token,
+                            e.version,
+                            a.started_at,
+                            a.started_at,
+                            'SUCCEEDED',
+                            '{}'::jsonb
+
+                        FROM execution_attempts a
+
+                        JOIN job_executions e
+                            ON e.id = a.execution_id
+
+                        WHERE a.id = ?
+                        """,
+
+                        UUID.randomUUID(),
+
+                        candidate.attemptRowId()
+                )
+        );
+
+        assertFalse(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE attempt_id = ?
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        candidate.attemptRowId()
+                )
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+    }
+
+    @Test
+    void shouldNeverReleaseCapacityOfReplacementWorkerIncarnation() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        UUID replacement = UUID.randomUUID();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        replacement,
+
+                        candidate.workerRegistryId()
+                )
+        );
+
+        assertFalse(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        var refreshed =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertFalse(
+                refreshed.workerIncarnationMatches()
+        );
+
+        assertFalse(
+                leaseRecovery.recover(refreshed)
+        );
+
+        assertEquals(
+                replacement,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT instance_id
+
+                        FROM workers
+
+                        WHERE id = ?
+                        """,
+
+                        UUID.class,
+
+                        candidate.workerRegistryId()
+                )
+        );
+
+        assertEquals(1, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldRejectRecoveryWhenReservedCapacityIsMissing() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET active_jobs = 0
+
+                        WHERE id = ?
+                        """,
+
+                        candidate.workerRegistryId()
+                )
+        );
+
+        var rejected = assertThrows(
+
+                IllegalStateException.class,
+
+                () -> leaseRecovery.recover(candidate)
+        );
+
+        assertEquals(
+                "Expired ownership has no reserved worker capacity",
+
+                rejected.getMessage()
+        );
+
+        assertEquals(
+                "RUNNING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM execution_attempts
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        candidate.attemptRowId()
+                )
+        );
+
+        assertEquals(
+                "ACTIVE",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM execution_leases
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        candidate.leaseRowId()
+                )
+        );
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+    @Test
+    void shouldRecoverExpiredOwnershipForPausedParentJob() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE jobs
+
+                        SET status = 'PAUSED',
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.jobId()
+                )
+        );
+
+        var candidate =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertTrue(
+                leaseRecovery.recover(candidate)
+        );
+
+        assertRecoveredOwnership(
+                fixture,
+
+                candidate,
+
+                "TIMED_OUT",
+
+                "EXECUTION_TIMED_OUT"
+        );
+
+        assertEquals(
+                "PAUSED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM jobs
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.jobId()
+                )
+        );
+    }
+
+    private DistributedExecutionLeaseRecoveryDiscoveryService.Candidate
+    findLeaseRecoveryCandidate(Fixture fixture) {
+
+        return leaseRecoveryDiscovery.discover(100)
+                .stream()
+                .filter(candidate ->
+                        candidate.executionRowId()
+                                == fixture.executionRowId()
+                )
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private void assertOwnershipStillRunning(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = a.execution_id
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'RUNNING'
+
+                          AND a.status = 'RUNNING'
+
+                          AND a.completed_at IS NULL
+
+                          AND l.status = 'ACTIVE'
+
+                          AND l.released_at IS NULL
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+    private void assertRecoveredOwnership(
+
+            Fixture fixture,
+
+            DistributedExecutionLeaseRecoveryDiscoveryService
+                    .Candidate candidate,
+
+            String executionStatus,
+
+            String eventType
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = a.execution_id
+
+                        WHERE e.id = ?
+
+                          AND e.status = ?
+
+                          AND e.version = ?
+
+                          AND e.attempt_count = ?
+
+                          AND e.next_retry_at IS NULL
+
+                          AND e.result_payload IS NULL
+
+                          AND a.id = ?
+
+                          AND a.status = 'ABANDONED'
+
+                          AND a.version = ?
+
+                          AND a.completed_at >=
+                              a.started_at
+
+                          AND a.duration_ms >= 0
+
+                          AND a.error_code =
+                              'LEASE_EXPIRED'
+
+                          AND a.result_payload IS NULL
+
+                          AND a.fencing_token = ?
+
+                          AND a.assignment_event_id = ?
+
+                          AND l.id = ?
+
+                          AND l.status = 'EXPIRED'
+
+                          AND l.version = ?
+
+                          AND l.release_reason =
+                              'LEASE_EXPIRED'
+
+                          AND l.released_at >=
+                              l.expires_at
+
+                          AND l.fencing_token =
+                              a.fencing_token
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        executionStatus,
+
+                        candidate.executionVersion() + 1,
+
+                        candidate.attemptNumber(),
+
+                        candidate.attemptRowId(),
+
+                        candidate.attemptVersion() + 1,
+
+                        candidate.fencingToken(),
+
+                        candidate.assignmentEventId(),
+
+                        candidate.leaseRowId(),
+
+                        candidate.leaseVersion() + 1
+                )
+        );
+
+        assertEquals(
+                !"TIMED_OUT".equals(executionStatus),
+
+                jdbc.queryForObject(
+                        """
+                        SELECT completed_at IS NOT NULL
+
+                        FROM job_executions
+
+                        WHERE id = ?
+                        """,
+
+                        Boolean.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+                          AND resource_id = ?
+                          AND action = ?
+
+                          AND actor_identifier =
+                              'taskmesh-distributed-recovery'
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        eventType
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_type = 'EXECUTION'
+                          AND aggregate_id = ?
+                          AND event_type = ?
+
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        eventType
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+
+                        candidate.assignmentEventId()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+
+        assertRecoveryLifecycleTotals(fixture);
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+    }
+
+
+    private void assertRecoveryLifecycleTotals(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                2L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+                          AND resource_id = ?
+
+                          AND action IN (
+                              'EXECUTION_STARTED',
+                              'EXECUTION_TIMED_OUT',
+                              'EXECUTION_DEAD_LETTERED',
+                              'EXECUTION_CANCELLED'
+                          )
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString()
+                )
+        );
+
+        assertEquals(
+                2L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_type = 'EXECUTION'
+                          AND aggregate_id = ?
+
+                          AND event_type IN (
+                              'EXECUTION_STARTED',
+                              'EXECUTION_TIMED_OUT',
+                              'EXECUTION_DEAD_LETTERED',
+                              'EXECUTION_CANCELLED'
+                          )
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldDiscoverExactDurablePendingWorkerResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var page = resultDiscovery.discover(100, null);
+
+        assertEquals(1, page.candidates().size());
+
+        assertFalse(page.hasMore());
+
+        assertTrue(page.nextCursor().isEmpty());
+
+        var candidate = page.candidates().getFirst();
+
+        assertEquals(
+                reportId,
+                candidate.reportId()
+        );
+
+        assertEquals(
+                fixture.request().assignmentEventId(),
+                candidate.assignmentEventId()
+        );
+
+        assertEquals(
+                fixture.executionRowId(),
+                candidate.executionRowId()
+        );
+
+        assertEquals(
+                fixture.executionId(),
+                candidate.executionId()
+        );
+
+        assertEquals(
+                fixture.jobId(),
+                candidate.jobId()
+        );
+
+        assertEquals(
+                fixture.workerRegistryId(),
+                candidate.workerRegistryId()
+        );
+
+        assertEquals(
+                fixture.request().workerInstanceId(),
+                candidate.workerInstanceId()
+        );
+
+        assertEquals(1, candidate.reportVersion());
+
+        assertEquals(1L, candidate.fencingToken());
+
+        assertEquals(1L, candidate.executionVersion());
+
+        assertEquals(0L, candidate.receiptVersion());
+
+        assertEquals("FAILED", candidate.reportedStatus());
+
+        assertFalse(
+                candidate.finishedAt().isBefore(
+                        candidate.startedAt()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+
+                          AND attempt_id = ?
+
+                          AND status = 'PENDING'
+
+                          AND processed_at IS NULL
+
+                          AND rejection_reason IS NULL
+                        """,
+
+                        Long.class,
+
+                        reportId,
+
+                        candidate.attemptRowId()
+                )
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldReturnEmptyResultPageWhenNoReceiptsExist() {
+
+        createClaimedFixture();
+
+        var page = resultDiscovery.discover(100, null);
+
+        assertTrue(page.candidates().isEmpty());
+
+        assertFalse(page.hasMore());
+
+        assertTrue(page.nextCursor().isEmpty());
+    }
+
+    @Test
+    void shouldExcludeAppliedAndRejectedResultReceipts() {
+
+        Fixture pending = createClaimedFixture();
+
+        Fixture applied = createClaimedFixture();
+
+        Fixture rejected = createClaimedFixture();
+
+        UUID pendingId = receiveDiscoveryResult(pending);
+
+        UUID appliedId = receiveDiscoveryResult(applied);
+
+        UUID rejectedId = receiveDiscoveryResult(rejected);
+
+        markDiscoveryResultProcessed(
+                appliedId,
+                "APPLIED",
+                null
+        );
+
+        markDiscoveryResultProcessed(
+                rejectedId,
+                "REJECTED",
+                "CONTROLLED_TEST_REJECTION"
+        );
+
+        var page = resultDiscovery.discover(100, null);
+
+        assertEquals(1, page.candidates().size());
+
+        assertEquals(
+                pendingId,
+                page.candidates().getFirst().reportId()
+        );
+
+        assertFalse(page.hasMore());
+
+        assertEquals(
+                "APPLIED",
+                discoveryReceiptStatus(appliedId)
+        );
+
+        assertEquals(
+                "REJECTED",
+                discoveryReceiptStatus(rejectedId)
+        );
+    }
+
+    @Test
+    void shouldPaginatePendingResultsWithoutDuplicates() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second = createClaimedFixture();
+
+        Fixture third = createClaimedFixture();
+
+        UUID firstId = receiveDiscoveryResult(first);
+
+        UUID secondId = receiveDiscoveryResult(second);
+
+        UUID thirdId = receiveDiscoveryResult(third);
+
+        /*
+         * Deterministic fixture ordering independent
+         * of transaction timestamp precision.
+         */
+
+        jdbc.update(
+                """
+                UPDATE worker_result_inbox
+
+                SET received_at =
+                    received_at - interval '20 seconds'
+
+                WHERE report_id = ?
+                """,
+
+                firstId
+        );
+
+        jdbc.update(
+                """
+                UPDATE worker_result_inbox
+
+                SET received_at =
+                    received_at - interval '10 seconds'
+
+                WHERE report_id = ?
+                """,
+
+                secondId
+        );
+
+        var firstPage = resultDiscovery.discover(1, null);
+
+        assertEquals(1, firstPage.candidates().size());
+
+        assertEquals(
+                firstId,
+                firstPage.candidates().getFirst().reportId()
+        );
+
+        assertTrue(firstPage.hasMore());
+
+        var secondPage = resultDiscovery.discover(
+                1,
+                firstPage.nextCursor().orElseThrow()
+        );
+
+        assertEquals(1, secondPage.candidates().size());
+
+        assertEquals(
+                secondId,
+                secondPage.candidates().getFirst().reportId()
+        );
+
+        assertTrue(secondPage.hasMore());
+
+        var thirdPage = resultDiscovery.discover(
+                1,
+                secondPage.nextCursor().orElseThrow()
+        );
+
+        assertEquals(1, thirdPage.candidates().size());
+
+        assertEquals(
+                thirdId,
+                thirdPage.candidates().getFirst().reportId()
+        );
+
+        assertFalse(thirdPage.hasMore());
+
+        var complete = resultDiscovery.discover(100, null);
+
+        assertEquals(
+                java.util.List.of(
+                        firstId,
+                        secondId,
+                        thirdId
+                ),
+
+                complete.candidates()
+                        .stream()
+                        .map(candidate -> candidate.reportId())
+                        .toList()
+        );
+    }
+
+    @Test
+    void shouldDiscoverPendingResultAfterLeaseExpires() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        /*
+         * The receipt was accepted while ownership
+         * was valid. Its lease subsequently expires.
+         *
+         * This fixture changes only the lease deadline,
+         * preserving the recorded result timestamps.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET acquired_at =
+                                clock_timestamp()
+                                - interval '400 seconds',
+
+                            renewed_at =
+                                clock_timestamp()
+                                - interval '400 seconds',
+
+                            expires_at =
+                                clock_timestamp()
+                                - interval '60 seconds',
+
+                            version = version + 1
+
+                        WHERE execution_id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        var page = resultDiscovery.discover(100, null);
+
+        assertEquals(1, page.candidates().size());
+
+        assertEquals(
+                reportId,
+                page.candidates().getFirst().reportId()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+    }
+
+    @Test
+    void shouldRejectInvalidResultDiscoveryParameters() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> resultDiscovery.discover(0, null)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> resultDiscovery.discover(-1, null)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> resultDiscovery.discover(101, null)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> resultDiscovery.discover(
+                        Integer.MAX_VALUE,
+                        null
+                )
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> new DistributedWorkerResultDiscoveryService
+                        .Cursor(
+                                OffsetDateTime.now(),
+                                new UUID(0L, 0L)
+                        )
+        );
+    }
+
+    private UUID receiveDiscoveryResult(
+            Fixture fixture
+    ) {
+
+        var report = bindingTestReport(fixture);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        return report.reportId();
+    }
+
+    private void markDiscoveryResultProcessed(
+            UUID reportId,
+            String status,
+            String rejectionReason
+    ) {
+
+        /*
+         * Synthetic disposition fixture.
+         * The real application coordinator is not
+         * implemented in this substage.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        WITH stamp AS MATERIALIZED (
+                            SELECT clock_timestamp() AS ts
+                        )
+
+                        UPDATE worker_result_inbox r
+
+                        SET status = ?,
+
+                            processed_at = stamp.ts,
+
+                            rejection_reason = ?,
+
+                            updated_at = GREATEST(
+                                r.updated_at,
+                                stamp.ts
+                            ),
+
+                            version = r.version + 1
+
+                        FROM stamp
+
+                        WHERE r.report_id = ?
+                          AND r.status = 'PENDING'
+                        """,
+
+                        status,
+                        rejectionReason,
+                        reportId
+                )
+        );
+    }
+
+    private String discoveryReceiptStatus(
+            UUID reportId
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT status
+
+                FROM worker_result_inbox
+
+                WHERE report_id = ?
+                """,
+
+                String.class,
+
+                reportId
+        );
+    }
+
+
+    @Test
+    void shouldAuthorizeExactDurableWorkerResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        var authorized = resultAuthorization
+                .authorize(candidate)
+                .orElseThrow();
+
+        assertEquals(candidate, authorized.receipt());
+
+        assertEquals(
+                "RUNNING",
+                authorized.currentExecutionStatus()
+        );
+
+        assertEquals(
+                1L,
+                authorized.currentExecutionVersion()
+        );
+
+        assertEquals(
+                "SIMULATION",
+                authorized.jobType()
+        );
+
+        assertEquals(
+                1,
+                authorized.attemptNumber()
+        );
+
+        assertNotNull(authorized.attemptId());
+
+        assertNotNull(authorized.leaseId());
+
+        assertNotNull(authorized.leaseExpiresAt());
+
+        assertEquals(
+                "PERMANENT_FAILURE",
+                authorized.errorCode()
+        );
+
+        assertNotNull(authorized.errorMessage());
+
+        assertNull(authorized.resultPayloadJson());
+
+        assertFalse(authorized.successful());
+
+        assertFalse(
+                authorized.cancellationRequested()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldRejectStaleResultReceiptVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var stale = findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        reportId
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(stale)
+                        .isEmpty()
+        );
+
+        var refreshed = findResultCandidate(reportId);
+
+        assertEquals(
+                stale.receiptVersion() + 1,
+                refreshed.receiptVersion()
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(refreshed)
+                        .isPresent()
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldRejectAuthorizationOfAlreadyProcessedResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        markDiscoveryResultProcessed(
+                reportId,
+                "APPLIED",
+                null
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isEmpty()
+        );
+
+        assertEquals(
+                "APPLIED",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldAuthorizeDurableResultAfterLeaseExpiration() {
+
+        Fixture fixture = createClaimedFixture();
+
+        /*
+         * Establish an earlier but currently valid
+         * ownership generation before accepting
+         * the durable result.
+         */
+        shiftOwnershipTime(
+                fixture,
+                60,
+                330
+        );
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        /*
+         * Controlled expiration fixture.
+         *
+         * Preserve acquisition and attempt timestamps.
+         * Only the lease deadline is changed.
+         */
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                                acquired_at
+                                + interval '30 seconds',
+
+                            version = version + 1
+
+                        WHERE execution_id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                Boolean.TRUE,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT expires_at <= clock_timestamp()
+
+                        FROM execution_leases
+
+                        WHERE execution_id = ?
+                        """,
+
+                        Boolean.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        var authorized = resultAuthorization
+                .authorize(candidate)
+                .orElseThrow();
+
+        assertEquals(
+                reportId,
+                authorized.receipt().reportId()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldAuthorizeCancellationRequestedAfterResultReceipt() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET status = 'CANCEL_REQUESTED',
+
+                            cancellation_requested_at =
+                                clock_timestamp(),
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        var authorized = resultAuthorization
+                .authorize(candidate)
+                .orElseThrow();
+
+        assertTrue(
+                authorized.cancellationRequested()
+        );
+
+        assertEquals(
+                "CANCEL_REQUESTED",
+                authorized.currentExecutionStatus()
+        );
+
+        assertEquals(
+                candidate.executionVersion() + 1,
+
+                authorized.currentExecutionVersion()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+    @Test
+    void shouldRejectResultAuthorizationForRetiredWorker() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        UUID replacement = UUID.randomUUID();
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        replacement,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isEmpty()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldRejectUnexpectedRunningExecutionVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isEmpty()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldRejectResultWithoutClaimedAssignmentAuthorization() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        /*
+         * Synthetic inconsistent durable fixture.
+         * A result must not be applied without
+         * the corresponding CLAIMED authorization.
+         */
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET status = 'OPEN',
+
+                            closed_at = NULL,
+
+                            close_reason = NULL,
+
+                            version = version + 1
+
+                        WHERE event_id = ?
+                        """,
+
+                        candidate.assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isEmpty()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldRejectResultAuthorizationWithoutReservedCapacity() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET active_jobs = 0
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isEmpty()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+    @Test
+    void shouldAuthorizeAcceptedResultForOfflineWorkerAndPausedJob() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET status = 'OFFLINE',
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE jobs
+
+                        SET status = 'PAUSED',
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.jobId()
+                )
+        );
+
+        assertTrue(
+                resultAuthorization.authorize(candidate)
+                        .isPresent()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    private DistributedWorkerResultDiscoveryService.Candidate
+    findResultCandidate(UUID reportId) {
+
+        return resultDiscovery.discover(100, null)
+                .candidates()
+                .stream()
+                .filter(candidate ->
+                        candidate.reportId()
+                                .equals(reportId)
+                )
+                .findFirst()
+                .orElseThrow();
+    }
+
+
+    @Test
+    void shouldAtomicallyApplySuccessfulWorkerResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(
+                fixture,
+                candidate
+        );
+
+        assertTrue(
+                resultDiscovery.discover(100, null)
+                        .candidates().isEmpty()
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(fixture.request())
+                        .isEmpty()
+        );
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    @Test
+    void shouldNeverApplySuccessfulResultTwice() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+
+        // Worker retransmission must still resolve
+        // against the original durable receipt.
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+    }
+
+    @Test
+    void shouldApplyAcceptedSuccessfulResultAfterLeaseExpiration() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 60, 330);
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        /*
+         * Controlled lease-expiration fixture.
+         *
+         * The result was durably accepted while
+         * the original lease remained valid.
+         */
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                            acquired_at
+                            + interval '30 seconds',
+
+                            version = version + 1
+
+                        WHERE execution_id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertTrue(
+                Boolean.TRUE.equals(
+                        jdbc.queryForObject(
+                                """
+                                SELECT expires_at <=
+                                       clock_timestamp()
+
+                                FROM execution_leases
+
+                                WHERE execution_id = ?
+                                """,
+
+                                Boolean.class,
+
+                                fixture.executionRowId()
+                        )
+                )
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+    }
+
+    @Test
+    void shouldDeadLetterPermanentWorkerFailure() {
+
+        Fixture fixture = createClaimedFixture();
+
+        UUID reportId = receiveDiscoveryResult(fixture);
+
+        var candidate = findResultCandidate(reportId);
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "DEAD_LETTER",
+                "PERMANENT_FAILURE",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "DEAD_LETTER",
+                "PERMANENT_FAILURE",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldApplyCancellationInsteadOfPendingSuccessfulResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        requestResultCancellation(fixture);
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                2L
+        );
+
+        // Original success report and JSON payload
+        // must remain intact in the durable inbox.
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+
+                          AND reported_status = 'SUCCEEDED'
+
+                          AND result_payload IS NOT NULL
+
+                          AND error_code IS NULL
+
+                          AND status = 'APPLIED'
+                        """,
+
+                        Long.class,
+
+                        report.reportId()
+                )
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectStaleSuccessfulResultApplicationCandidate() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var stale =
+                findResultCandidate(report.reportId());
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        report.reportId()
+                )
+        );
+
+        assertFalse(
+                resultApplication.apply(stale)
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        assertEquals(
+                "PENDING",
+
+                discoveryReceiptStatus(report.reportId())
+        );
+
+        var refreshed =
+                findResultCandidate(report.reportId());
+
+        assertTrue(
+                resultApplication.apply(refreshed)
+        );
+
+        assertSuccessfullyApplied(
+                fixture,
+                refreshed
+        );
+    }
+
+    @Test
+    void shouldApplyAcceptedSuccessfulResultForOfflineWorkerAndPausedJob() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        jdbc.update(
+                """
+                UPDATE workers
+
+                SET status = 'OFFLINE',
+
+                    version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.workerRegistryId()
+        );
+
+        jdbc.update(
+                """
+                UPDATE jobs
+
+                SET status = 'PAUSED',
+
+                    version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.jobId()
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+
+        assertEquals(
+                "OFFLINE",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status FROM workers
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertEquals(
+                "PAUSED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status FROM jobs
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.jobId()
+                )
+        );
+    }
+
+    @Test
+    void shouldDeferSuccessfulResultWithInvalidCompletionTime() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        /*
+         * Synthetic anomalous receipt:
+         * completion exceeds the execution budget.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET finished_at =
+                                started_at
+                                + interval '301 seconds',
+
+                            version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        report.reportId()
+                )
+        );
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertEquals(
+                "PENDING",
+
+                discoveryReceiptStatus(report.reportId())
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    private com.taskmesh.common.execution.WorkerExecutionResult
+    receiveSuccessfulWorkerResult(Fixture fixture) {
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var output =
+                com.taskmesh.common.execution.JobHandlerResult
+                        .success(
+                                Map.of(
+                                        "status",
+                                        "completed",
+
+                                        "processedRecords",
+                                        42,
+
+                                        "details",
+                                        Map.of(
+                                                "successful",
+                                                true,
+
+                                                "durationMs",
+                                                500
+                                        )
+                                )
+                        );
+
+        var outcome =
+                com.taskmesh.common.execution.HandlerExecutionOutcome
+                        .success(output);
+
+        var report =
+                com.taskmesh.common.execution.WorkerExecutionResult
+                        .fromGrant(
+                                UUID.randomUUID(),
+                                grant,
+                                grant.startedAt(),
+                                outcome
+                        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        return report;
+    }
+
+    private void assertSuccessfullyApplied(
+
+            Fixture fixture,
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    candidate
+    ) {
+
+        /*
+         * Verify the complete durable state as
+         * one relational ownership invariant.
+         */
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox r
+
+                        JOIN execution_attempts a
+                            ON a.id = r.attempt_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = r.execution_row_id
+
+                        WHERE r.report_id = ?
+
+                          AND r.status = 'APPLIED'
+
+                          AND r.version = ?
+
+                          AND r.processed_at >= r.received_at
+
+                          AND r.rejection_reason IS NULL
+
+                          AND r.reported_status = 'SUCCEEDED'
+
+                          AND r.result_payload IS NOT NULL
+
+                          AND a.status = 'SUCCEEDED'
+
+                          AND a.completed_at = r.finished_at
+
+                          AND a.duration_ms >= 0
+
+                          AND a.error_code IS NULL
+
+                          AND a.error_message IS NULL
+
+                          AND a.result_payload =
+                              r.result_payload
+
+                          AND a.assignment_event_id =
+                              r.assignment_event_id
+
+                          AND a.fencing_token =
+                              r.fencing_token
+
+                          AND l.status = 'RELEASED'
+
+                          AND l.release_reason =
+                              'ATTEMPT_COMPLETED'
+
+                          AND l.released_at IS NOT NULL
+
+                          AND l.fencing_token =
+                              a.fencing_token
+
+                          AND e.status = 'SUCCEEDED'
+
+                          AND e.version = ?
+
+                          AND e.completed_at =
+                              r.finished_at
+
+                          AND e.result_payload =
+                              r.result_payload
+
+                          AND e.error_message IS NULL
+
+                          AND e.next_retry_at IS NULL
+
+                          AND e.attempt_count = 1
+                        """,
+
+                        Long.class,
+
+                        candidate.reportId(),
+
+                        candidate.receiptVersion() + 1,
+
+                        candidate.executionVersion() + 1
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action = 'EXECUTION_SUCCEEDED'
+
+                          AND actor_identifier =
+                              'taskmesh-distributed-result-applier'
+
+                          AND metadata ->> 'reportId' = ?
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        candidate.reportId().toString()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_type = 'EXECUTION'
+
+                          AND aggregate_id = ?
+
+                          AND event_type =
+                              'EXECUTION_SUCCEEDED'
+
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString()
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                "PENDING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM worker_assignment_inbox
+
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+
+                        candidate.assignmentEventId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldApplyRetryableTransientWorkerFailure() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "FAILED",
+                "TRANSIENT_FAILURE",
+                "EXECUTION_FAILED",
+                1L
+        );
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    @Test
+    void shouldApplyRetryableWorkerTimeout() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TIMED_OUT"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "TIMED_OUT",
+                "TIMED_OUT",
+                "TIMED_OUT",
+                "EXECUTION_TIMED_OUT",
+                1L
+        );
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    @Test
+    void shouldDeadLetterTransientFailureWhenRetriesAreExhausted() {
+
+        Fixture fixture = createClaimedFixture();
+
+        exhaustResultRetryBudget(fixture);
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "DEAD_LETTER",
+                "TRANSIENT_FAILURE",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldDeadLetterTimeoutWhenRetriesAreExhausted() {
+
+        Fixture fixture = createClaimedFixture();
+
+        exhaustResultRetryBudget(fixture);
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TIMED_OUT"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "TIMED_OUT",
+                "DEAD_LETTER",
+                "TIMED_OUT",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldApplyWorkerReportedCancellation() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "CANCELLED"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldPrioritizeCancellationOverPendingFailureResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        requestResultCancellation(fixture);
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                2L
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+
+                          AND reported_status = 'FAILED'
+
+                          AND error_code =
+                              'TRANSIENT_FAILURE'
+
+                          AND status = 'APPLIED'
+                        """,
+
+                        Long.class,
+
+                        candidate.reportId()
+                )
+        );
+    }
+
+    @Test
+    void shouldDeadLetterInvalidWorkerPayload() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "INVALID_PAYLOAD"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "DEAD_LETTER",
+                "INVALID_PAYLOAD",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldDeadLetterUnavailableWorkerHandler() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "HANDLER_NOT_FOUND"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "DEAD_LETTER",
+                "HANDLER_NOT_FOUND",
+                "EXECUTION_DEAD_LETTERED",
+                1L
+        );
+    }
+
+    private DistributedWorkerResultDiscoveryService.Candidate
+    receiveFailureCandidate(
+            Fixture fixture,
+            String errorCode
+    ) {
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var code =
+                com.taskmesh.common.execution
+                        .JobHandlerException.Code
+                        .valueOf(errorCode);
+
+        var outcome =
+                com.taskmesh.common.execution
+                        .HandlerExecutionOutcome.failure(
+                                code,
+                                "Controlled worker outcome test"
+                        );
+
+        var report =
+                com.taskmesh.common.execution
+                        .WorkerExecutionResult.fromGrant(
+                                UUID.randomUUID(),
+                                grant,
+                                grant.startedAt(),
+                                outcome
+                        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        return findResultCandidate(
+                report.reportId()
+        );
+    }
+
+    private void exhaustResultRetryBudget(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET max_retries = 0
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    private void requestResultCancellation(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET status = 'CANCEL_REQUESTED',
+
+                            cancellation_requested_at =
+                                clock_timestamp(),
+
+                            version = version + 1
+
+                        WHERE id = ?
+
+                          AND status = 'RUNNING'
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    private void assertNonSuccessfulResultApplied(
+
+            Fixture fixture,
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    candidate,
+
+            String attemptStatus,
+
+            String executionStatus,
+
+            String errorCode,
+
+            String eventType,
+
+            long executionVersionIncrement
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox r
+
+                        JOIN execution_attempts a
+                            ON a.id = r.attempt_id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = r.execution_row_id
+
+                        WHERE r.report_id = ?
+
+                          AND r.status = 'APPLIED'
+
+                          AND r.version = ?
+
+                          AND r.reported_status = ?
+
+                          AND r.processed_at >=
+                              r.received_at
+
+                          AND r.rejection_reason IS NULL
+
+                          AND a.status = ?
+
+                          AND a.error_code = ?
+
+                          AND a.error_message IS NOT NULL
+
+                          AND a.result_payload IS NULL
+
+                          AND a.completed_at >= a.started_at
+
+                          AND a.duration_ms >= 0
+
+                          AND a.assignment_event_id =
+                              r.assignment_event_id
+
+                          AND a.fencing_token =
+                              r.fencing_token
+
+                          AND l.status = 'RELEASED'
+
+                          AND l.release_reason =
+                              'ATTEMPT_COMPLETED'
+
+                          AND l.released_at IS NOT NULL
+
+                          AND e.status = ?
+
+                          AND e.version = ?
+
+                          AND e.result_payload IS NULL
+
+                          AND e.error_message LIKE ?
+
+                          AND e.attempt_count = 1
+
+                          AND e.next_retry_at IS NULL
+
+                          AND (
+                              (
+                                  e.status IN (
+                                      'FAILED',
+                                      'TIMED_OUT'
+                                  )
+
+                                  AND e.completed_at IS NULL
+                              )
+
+                              OR
+
+                              (
+                                  e.status IN (
+                                      'DEAD_LETTER',
+                                      'CANCELLED'
+                                  )
+
+                                  AND e.completed_at =
+                                      a.completed_at
+                              )
+                          )
+
+                          AND (
+                              e.status <> 'CANCELLED'
+
+                              OR (
+                                  e.cancellation_requested_at
+                                      IS NOT NULL
+
+                                  AND e.completed_at >=
+                                      e.cancellation_requested_at
+                              )
+                          )
+                        """,
+
+                        Long.class,
+
+                        candidate.reportId(),
+
+                        candidate.receiptVersion() + 1,
+
+                        candidate.reportedStatus(),
+
+                        attemptStatus,
+
+                        errorCode,
+
+                        executionStatus,
+
+                        candidate.executionVersion()
+                                + executionVersionIncrement,
+
+                        errorCode + ":%"
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action = ?
+
+                          AND actor_identifier =
+                              'taskmesh-distributed-result-applier'
+
+                          AND metadata ->> 'reportId' = ?
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        eventType,
+
+                        candidate.reportId().toString()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM outbox_events
+
+                        WHERE aggregate_type = 'EXECUTION'
+
+                          AND aggregate_id = ?
+
+                          AND event_type = ?
+
+                          AND status = 'PENDING'
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        eventType
+                )
+        );
+
+        assertEquals(
+                2L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action IN (
+                              'EXECUTION_STARTED',
+                              'EXECUTION_SUCCEEDED',
+                              'EXECUTION_FAILED',
+                              'EXECUTION_TIMED_OUT',
+                              'EXECUTION_CANCELLED',
+                              'EXECUTION_DEAD_LETTERED'
+                          )
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString()
+                )
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        candidate.assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                resultDiscovery.discover(100, null)
+                        .candidates().isEmpty()
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(fixture.request())
+                        .isEmpty()
+        );
+    }
+
+
+    @Test
+    void shouldReleaseOnlyCompletedExecutionSlotOnSharedWorker() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        var report =
+                receiveSuccessfulWorkerResult(first);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertTrue(resultApplication.apply(candidate));
+
+        assertWorkerSlots(first, 1);
+
+        assertEquals(
+                initialVersion + 1,
+                workerVersion(first)
+        );
+
+        assertEquals(
+                "SUCCEEDED",
+                executionStatus(first)
+        );
+
+        assertActiveExecutionOwnership(second);
+
+        // Duplicate application must not release
+        // the second execution's reserved slot.
+
+        assertFalse(resultApplication.apply(candidate));
+
+        assertWorkerSlots(first, 1);
+
+        assertEquals(
+                initialVersion + 1,
+                workerVersion(first)
+        );
+
+        shiftOwnershipTime(second, 400, 330);
+
+        var recovery =
+                findLeaseRecoveryCandidate(second);
+
+        assertTrue(leaseRecovery.recover(recovery));
+
+        assertWorkerSlots(first, 0);
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        assertSuccessfullyApplied(first, candidate);
+
+        assertRecoveredOwnership(
+                second,
+                recovery,
+                "TIMED_OUT",
+                "EXECUTION_TIMED_OUT"
+        );
+    }
+
+    @Test
+    void shouldReleaseFailedExecutionWithoutAffectingSiblingOwnership() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        var failure = receiveFailureCandidate(
+                first,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(resultApplication.apply(failure));
+
+        assertWorkerSlots(first, 1);
+
+        assertEquals(
+                "FAILED",
+                executionStatus(first)
+        );
+
+        assertActiveExecutionOwnership(second);
+
+        assertFalse(resultApplication.apply(failure));
+
+        assertWorkerSlots(first, 1);
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        var success =
+                findResultCandidate(report.reportId());
+
+        assertTrue(resultApplication.apply(success));
+
+        assertWorkerSlots(first, 0);
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        assertSuccessfullyApplied(second, success);
+
+        assertNonSuccessfulResultApplied(
+                first,
+                failure,
+                "FAILED",
+                "FAILED",
+                "TRANSIENT_FAILURE",
+                "EXECUTION_FAILED",
+                1L
+        );
+    }
+
+    @Test
+    void shouldReleaseCancelledExecutionWithoutAffectingSiblingOwnership() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        var cancellation = receiveFailureCandidate(
+                first,
+                "CANCELLED"
+        );
+
+        assertTrue(
+                resultApplication.apply(cancellation)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertEquals(
+                "CANCELLED",
+                executionStatus(first)
+        );
+
+        assertActiveExecutionOwnership(second);
+
+        assertFalse(
+                resultApplication.apply(cancellation)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        var success =
+                findResultCandidate(report.reportId());
+
+        assertTrue(resultApplication.apply(success));
+
+        assertWorkerSlots(first, 0);
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        assertNonSuccessfulResultApplied(
+                first,
+                cancellation,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                1L
+        );
+
+        assertSuccessfullyApplied(second, success);
+    }
+
+    @Test
+    void shouldRecoverTwoExpiredOwnershipGenerationsExactlyOnce() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        shiftOwnershipTime(first, 500, 330);
+
+        shiftOwnershipTime(second, 400, 330);
+
+        var firstRecovery =
+                findLeaseRecoveryCandidate(first);
+
+        var secondRecovery =
+                findLeaseRecoveryCandidate(second);
+
+        assertTrue(
+                leaseRecovery.recover(firstRecovery)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertActiveExecutionOwnership(second);
+
+        assertFalse(
+                leaseRecovery.recover(firstRecovery)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertTrue(
+                leaseRecovery.recover(secondRecovery)
+        );
+
+        assertWorkerSlots(first, 0);
+
+        assertFalse(
+                leaseRecovery.recover(secondRecovery)
+        );
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        assertRecoveredOwnership(
+                first,
+                firstRecovery,
+                "TIMED_OUT",
+                "EXECUTION_TIMED_OUT"
+        );
+
+        assertRecoveredOwnership(
+                second,
+                secondRecovery,
+                "TIMED_OUT",
+                "EXECUTION_TIMED_OUT"
+        );
+    }
+
+    @Test
+    void shouldReuseReleasedSlotWithoutAllowingOldResultToReleaseItAgain() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        Fixture third =
+                createAdditionalWorkerExecution(first, 2L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        // Both worker slots are occupied.
+        assertTrue(
+                claims.claim(third.request()).isEmpty()
+        );
+
+        assertEquals(
+                "QUEUED",
+                executionStatus(third)
+        );
+
+        assertEquals(0L, countAttempts(third));
+
+        assertEquals(0L, countLeases(third));
+
+        assertEquals(
+                initialVersion,
+                workerVersion(first)
+        );
+
+        var firstReport =
+                receiveSuccessfulWorkerResult(first);
+
+        var firstResult =
+                findResultCandidate(firstReport.reportId());
+
+        assertTrue(
+                resultApplication.apply(firstResult)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        // The released slot can now be reused.
+        assertTrue(
+                claims.claim(third.request()).isPresent()
+        );
+
+        assertWorkerSlots(first, 2);
+
+        assertActiveExecutionOwnership(second);
+
+        assertActiveExecutionOwnership(third);
+
+        // An old result must not release a slot
+        // that now belongs to a new execution.
+
+        assertFalse(
+                resultApplication.apply(firstResult)
+        );
+
+        assertWorkerSlots(first, 2);
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        var secondReport =
+                receiveSuccessfulWorkerResult(second);
+
+        var secondResult =
+                findResultCandidate(secondReport.reportId());
+
+        assertTrue(
+                resultApplication.apply(secondResult)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertActiveExecutionOwnership(third);
+
+        var thirdReport =
+                receiveSuccessfulWorkerResult(third);
+
+        var thirdResult =
+                findResultCandidate(thirdReport.reportId());
+
+        assertTrue(
+                resultApplication.apply(thirdResult)
+        );
+
+        assertWorkerSlots(first, 0);
+
+        assertEquals(
+                initialVersion + 4,
+                workerVersion(first)
+        );
+
+        assertSuccessfullyApplied(first, firstResult);
+
+        assertSuccessfullyApplied(second, secondResult);
+
+        assertSuccessfullyApplied(third, thirdResult);
+    }
+
+    @Test
+    void shouldPreservePendingResultSlotWhileRecoveringAnotherExpiredExecution() {
+
+        Fixture first = createClaimedFixture();
+
+        Fixture second =
+                claimAdditionalWorkerExecution(first, 1L);
+
+        assertWorkerSlots(first, 2);
+
+        long initialVersion = workerVersion(first);
+
+        shiftOwnershipTime(first, 60, 330);
+
+        var report =
+                receiveSuccessfulWorkerResult(first);
+
+        var result =
+                findResultCandidate(report.reportId());
+
+        // Simulate expiration after durable receipt.
+        // Preserve the original ownership timestamps.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                                acquired_at
+                                + interval '30 seconds',
+
+                            version = version + 1
+
+                        WHERE execution_id = ?
+                        """,
+
+                        first.executionRowId()
+                )
+        );
+
+        shiftOwnershipTime(second, 400, 330);
+
+        var recoverable =
+                leaseRecoveryDiscovery.discover(100);
+
+        assertEquals(1, recoverable.size());
+
+        assertEquals(
+                second.executionRowId(),
+                recoverable.getFirst().executionRowId()
+        );
+
+        var recovery = recoverable.getFirst();
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(report.reportId())
+        );
+
+        assertActiveExecutionOwnership(first);
+
+        assertFalse(
+                leaseRecovery.recover(recovery)
+        );
+
+        assertWorkerSlots(first, 1);
+
+        assertTrue(
+                resultApplication.apply(result)
+        );
+
+        assertWorkerSlots(first, 0);
+
+        assertEquals(
+                initialVersion + 2,
+                workerVersion(first)
+        );
+
+        assertSuccessfullyApplied(first, result);
+
+        assertRecoveredOwnership(
+                second,
+                recovery,
+                "TIMED_OUT",
+                "EXECUTION_TIMED_OUT"
+        );
+    }
+
+    private Fixture claimAdditionalWorkerExecution(
+            Fixture existing,
+            long kafkaOffset
+    ) {
+
+        Fixture additional =
+                createAdditionalWorkerExecution(
+                        existing,
+                        kafkaOffset
+                );
+
+        assertTrue(
+                claims.claim(
+                        additional.request()
+                ).isPresent()
+        );
+
+        return additional;
+    }
+
+    private Fixture createAdditionalWorkerExecution(
+            Fixture existing,
+            long kafkaOffset
+    ) {
+
+        UUID executionId = UUID.randomUUID();
+
+        Long executionRowId = jdbc.queryForObject(
+                """
+                INSERT INTO job_executions (
+                    execution_id,
+                    job_id,
+                    trigger_type,
+                    status,
+                    job_type,
+                    priority,
+                    payload,
+                    timeout_seconds,
+                    max_retries,
+                    retry_delay_seconds,
+                    attempt_count,
+                    scheduled_at,
+                    available_at,
+                    queued_at
+                )
+
+                SELECT
+                    ?,
+                    e.job_id,
+                    'DEPENDENCY',
+                    'QUEUED',
+                    e.job_type,
+                    e.priority,
+                    e.payload,
+                    e.timeout_seconds,
+                    e.max_retries,
+                    e.retry_delay_seconds,
+                    0,
+                    clock_timestamp() - interval '120 seconds',
+                    clock_timestamp() - interval '60 seconds',
+                    clock_timestamp() - interval '30 seconds'
+
+                FROM job_executions e
+
+                WHERE e.id = ?
+
+                RETURNING id
+                """,
+
+                Long.class,
+
+                executionId,
+
+                existing.executionRowId()
+        );
+
+        assertNotNull(executionRowId);
+
+        UUID eventId = UUID.randomUUID();
+
+        Fixture additional = new Fixture(
+
+                existing.jobId(),
+
+                existing.workerRegistryId(),
+
+                executionRowId,
+
+                executionId,
+
+                new ClaimRequest(
+                        eventId,
+                        existing.request().workerId(),
+                        existing.request().workerInstanceId()
+                )
+        );
+
+        fixtures.add(additional);
+
+        insertAssignment(
+                additional,
+                eventId,
+                kafkaOffset
+        );
+
+        // Support the existing fixture helper
+        // whether it creates authorization itself
+        // or delegates authorization to its caller.
+
+        Long authorizationCount =
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_assignment_intents
+
+                        WHERE event_id = ?
+                        """,
+
+                        Long.class,
+
+                        eventId
+                );
+
+        assertNotNull(authorizationCount);
+
+        if (authorizationCount == 0L) {
+
+            AssignmentIntentTestFixtures.authorizeReceipt(
+                    jdbc,
+                    eventId
+            );
+        }
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        eventId
+                )
+        );
+
+        return additional;
+    }
+
+    private void assertWorkerSlots(
+            Fixture fixture,
+            int expected
+    ) {
+
+        assertEquals(
+                expected,
+                activeJobs(fixture)
+        );
+
+        // Count all current ACTIVE leases, including
+        // expired leases awaiting durable recovery.
+
+        assertEquals(
+                (long) expected,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_leases l
+
+                        WHERE l.worker_id = ?
+
+                          AND l.worker_instance_id = ?
+
+                          AND l.status = 'ACTIVE'
+                        """,
+
+                        Long.class,
+
+                        fixture.workerRegistryId(),
+
+                        fixture.request().workerInstanceId()
+                )
+        );
+
+        assertEquals(
+                (long) expected,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        WHERE a.worker_id = ?
+
+                          AND a.worker_instance_id = ?
+
+                          AND a.status = 'RUNNING'
+                        """,
+
+                        Long.class,
+
+                        fixture.workerRegistryId(),
+
+                        fixture.request().workerInstanceId()
+                )
+        );
+    }
+
+    private void assertActiveExecutionOwnership(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions e
+
+                        JOIN execution_attempts a
+                            ON a.execution_id = e.id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'RUNNING'
+
+                          AND a.status = 'RUNNING'
+
+                          AND a.completed_at IS NULL
+
+                          AND l.status = 'ACTIVE'
+
+                          AND l.released_at IS NULL
+
+                          AND l.worker_id = a.worker_id
+
+                          AND l.worker_instance_id =
+                              a.worker_instance_id
+
+                          AND l.fencing_token =
+                              a.fencing_token
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(1L, countAudits(fixture));
+
+        assertEquals(1L, countOutboxEvents(fixture));
+    }
+
+
+    @Test
+    void shouldScheduleAndRequeueTransientFailure() {
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(candidate));
+
+        assertRetryScheduled(fixture, candidate);
+
+        assertFalse(retryService.advance(candidate));
+
+        assertFalse(isDiscoverable(fixture));
+
+        makeRetryDue(fixture);
+
+        var due = findRetryCandidate(fixture);
+
+        assertEquals(
+                "RETRY_SCHEDULED",
+                due.status()
+        );
+
+        assertTrue(retryService.advance(due));
+
+        assertRetryRequeued(fixture, due);
+
+        assertFalse(retryService.advance(due));
+
+        assertEquals(
+                1L,
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+
+        assertEquals(
+                1L,
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_QUEUED"
+                )
+        );
+    }
+
+    @Test
+    void shouldScheduleRetryAfterWorkerTimeout() {
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TIMED_OUT"
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        assertEquals(
+                "TIMED_OUT",
+                candidate.status()
+        );
+
+        assertTrue(retryService.advance(candidate));
+
+        assertRetryScheduled(fixture, candidate);
+
+        makeRetryDue(fixture);
+
+        var due = findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(due));
+
+        assertRetryRequeued(fixture, due);
+    }
+
+    @Test
+    void shouldScheduleRetryAfterAbandonedOwnershipRecovery() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(
+                fixture,
+                400,
+                330
+        );
+
+        var recovery =
+                findLeaseRecoveryCandidate(fixture);
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        assertEquals(
+                "TIMED_OUT",
+                candidate.status()
+        );
+
+        assertTrue(retryService.advance(candidate));
+
+        assertRetryScheduled(fixture, candidate);
+
+        makeRetryDue(fixture);
+
+        var due = findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(due));
+
+        assertRetryRequeued(fixture, due);
+
+        assertEquals(
+                "EXPIRED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM execution_leases
+
+                        WHERE execution_id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    @Test
+    void shouldDeadLetterFinalizedFailureWhenRetryBudgetIsExhausted() {
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        exhaustResultRetryBudget(fixture);
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(candidate));
+
+        assertEquals(
+                "DEAD_LETTER",
+                executionStatus(fixture)
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND completed_at IS NOT NULL
+
+                          AND next_retry_at IS NULL
+
+                          AND attempt_count = 1
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(
+                1L,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_DEAD_LETTERED"
+                )
+        );
+
+        assertFalse(retryService.advance(candidate));
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldNotRequeueBeforeRetryDelayElapses() {
+
+        Fixture fixture = createClaimedFixture();
+
+        // A long controlled delay prevents
+        // wall-clock-sensitive test failures.
+
+        jdbc.update(
+                """
+                UPDATE job_executions
+
+                SET retry_delay_seconds = 3600
+
+                WHERE id = ?
+                """,
+
+                fixture.executionRowId()
+        );
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(candidate));
+
+        assertRetryScheduled(fixture, candidate);
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        OffsetDateTime retryAt =
+                jdbc.queryForObject(
+                        """
+                        SELECT next_retry_at
+
+                        FROM job_executions
+
+                        WHERE id = ?
+                        """,
+
+                        OffsetDateTime.class,
+
+                        fixture.executionRowId()
+                );
+
+        var premature =
+                new DistributedExecutionRetryService.Candidate(
+
+                        candidate.executionRowId(),
+
+                        candidate.executionId(),
+
+                        candidate.jobId(),
+
+                        "RETRY_SCHEDULED",
+
+                        candidate.executionVersion() + 1,
+
+                        candidate.attemptNumber(),
+
+                        candidate.attemptRowId(),
+
+                        candidate.attemptVersion(),
+
+                        candidate.leaseRowId(),
+
+                        candidate.leaseVersion(),
+
+                        retryAt
+                );
+
+        assertFalse(
+                retryService.advance(premature)
+        );
+
+        assertFalse(isDiscoverable(fixture));
+
+        assertEquals(
+                "RETRY_SCHEDULED",
+                executionStatus(fixture)
+        );
+    }
+
+    @Test
+    void shouldDeferRetryForPausedParentJob() {
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        jdbc.update(
+                """
+                UPDATE jobs
+
+                SET status = 'PAUSED',
+
+                    version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.jobId()
+        );
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        assertFalse(
+                retryService.advance(candidate)
+        );
+
+        assertEquals(
+                "FAILED",
+                executionStatus(fixture)
+        );
+
+        jdbc.update(
+                """
+                UPDATE jobs
+
+                SET status = 'ACTIVE',
+
+                    version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.jobId()
+        );
+
+        var refreshed =
+                findRetryCandidate(fixture);
+
+        assertTrue(retryService.advance(refreshed));
+
+        assertRetryScheduled(fixture, refreshed);
+    }
+
+    @Test
+    void shouldRejectStaleRetryExecutionVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var stale =
+                findRetryCandidate(fixture);
+
+        jdbc.update(
+                """
+                UPDATE job_executions
+
+                SET version = version + 1
+
+                WHERE id = ?
+                """,
+
+                fixture.executionRowId()
+        );
+
+        assertFalse(
+                retryService.advance(stale)
+        );
+
+        assertEquals(
+                "FAILED",
+                executionStatus(fixture)
+        );
+
+        var refreshed =
+                findRetryCandidate(fixture);
+
+        assertEquals(
+                stale.executionVersion() + 1,
+                refreshed.executionVersion()
+        );
+
+        assertTrue(retryService.advance(refreshed));
+
+        assertRetryScheduled(fixture, refreshed);
+    }
+
+    @Test
+    void shouldBlockRetryWhenPreviousResultIsUnresolved() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var result = receiveFailureCandidate(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(
+                resultApplication.apply(result)
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        /*
+         * Synthetic inconsistent-state fixture.
+         *
+         * Models a finalized attempt whose result
+         * disposition requires reconciliation.
+         */
+
+        jdbc.update(
+                """
+                UPDATE worker_result_inbox
+
+                SET status = 'PENDING',
+
+                    processed_at = NULL,
+
+                    version = version + 1
+
+                WHERE report_id = ?
+                """,
+
+                result.reportId()
+        );
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        assertFalse(
+                retryService.advance(candidate)
+        );
+
+        assertEquals(
+                "FAILED",
+                executionStatus(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(
+                0L,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+    }
+
+    private void applyRetryableFailure(
+            Fixture fixture,
+            String errorCode
+    ) {
+
+        var candidate =
+                receiveFailureCandidate(
+                        fixture,
+                        errorCode
+                );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertEquals(
+                "TIMED_OUT".equals(errorCode)
+
+                        ? "TIMED_OUT"
+
+                        : "FAILED",
+
+                executionStatus(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+    }
+
+    private DistributedExecutionRetryService.Candidate
+    findRetryCandidate(Fixture fixture) {
+
+        return retryService.discover(100)
+
+                .stream()
+
+                .filter(candidate ->
+                        candidate.executionRowId()
+                                == fixture.executionRowId()
+                )
+
+                .findFirst()
+
+                .orElseThrow();
+    }
+
+    private void makeRetryDue(Fixture fixture) {
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        WITH stamp AS MATERIALIZED (
+
+                            SELECT clock_timestamp()
+                                    - interval '1 second'
+                                    AS ts
+                        )
+
+                        UPDATE job_executions e
+
+                        SET next_retry_at = stamp.ts,
+
+                            available_at = stamp.ts
+
+                        FROM stamp
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'RETRY_SCHEDULED'
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+    private long countRetryEvent(
+            Fixture fixture,
+            String eventType
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT count(*)
+
+                FROM outbox_events
+
+                WHERE aggregate_type = 'EXECUTION'
+
+                  AND aggregate_id = ?
+
+                  AND event_type = ?
+                """,
+
+                Long.class,
+
+                fixture.executionId().toString(),
+
+                eventType
+        );
+    }
+
+    private void assertRetryScheduled(
+
+            Fixture fixture,
+
+            DistributedExecutionRetryService.Candidate
+                    previous
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND status = 'RETRY_SCHEDULED'
+
+                          AND version = ?
+
+                          AND attempt_count = ?
+
+                          AND next_retry_at IS NOT NULL
+
+                          AND next_retry_at = available_at
+
+                          AND completed_at IS NULL
+
+                          AND result_payload IS NULL
+
+                          AND error_message IS NOT NULL
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        previous.executionVersion() + 1,
+
+                        previous.attemptNumber()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action =
+                              'EXECUTION_RETRY_SCHEDULED'
+
+                          AND actor_identifier =
+                              'taskmesh-distributed-retry'
+                        """,
+
+                        Long.class,
+
+                        fixture.executionId().toString()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertFalse(isDiscoverable(fixture));
+    }
+
+    private void assertRetryRequeued(
+
+            Fixture fixture,
+
+            DistributedExecutionRetryService.Candidate
+                    previous
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions
+
+                        WHERE id = ?
+
+                          AND status = 'QUEUED'
+
+                          AND version = ?
+
+                          AND attempt_count = ?
+
+                          AND next_retry_at IS NULL
+
+                          AND started_at IS NULL
+
+                          AND queued_at IS NOT NULL
+
+                          AND completed_at IS NULL
+
+                          AND result_payload IS NULL
+
+                          AND error_message IS NULL
+
+                          AND available_at <=
+                              clock_timestamp()
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        previous.executionVersion() + 1,
+
+                        previous.attemptNumber()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(
+                1L,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_QUEUED"
+                )
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        assertTrue(
+                grants.findGrant(fixture.request())
+                        .isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(fixture.request())
+                        .isEmpty()
+        );
+    }
+
+
+    @Test
+    void shouldClaimFreshOwnershipAfterTransientFailureRetry() {
+
+        Fixture first = createClaimedFixture();
+
+        var original = receiveFailureCandidate(
+                first,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(resultApplication.apply(original));
+
+        UUID previousLeaseId =
+                currentRetryLeaseId(first);
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        assertNotEquals(
+                previousLeaseId,
+                currentRetryLeaseId(second)
+        );
+
+        assertNotEquals(
+                first.request().assignmentEventId(),
+                second.request().assignmentEventId()
+        );
+
+        assertEquals(
+                "CLAIMED",
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        first.request().assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                grants.findGrant(first.request()).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(first.request()).isEmpty()
+        );
+
+        assertFalse(
+                resultApplication.apply(original)
+        );
+
+        assertWorkerSlots(second, 1);
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        var result =
+                findResultCandidate(report.reportId());
+
+        assertTrue(resultApplication.apply(result));
+
+        assertCompletedRetryGeneration(second, 2);
+    }
+
+    @Test
+    void shouldClaimFreshOwnershipAfterTimeoutRetry() {
+
+        Fixture first = createClaimedFixture();
+
+        var original = receiveFailureCandidate(
+                first,
+                "TIMED_OUT"
+        );
+
+        assertTrue(resultApplication.apply(original));
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        assertFalse(
+                resultApplication.apply(original)
+        );
+
+        assertWorkerSlots(second, 1);
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        assertTrue(
+                resultApplication.apply(
+                        findResultCandidate(report.reportId())
+                )
+        );
+
+        assertCompletedRetryGeneration(second, 2);
+    }
+
+    @Test
+    void shouldReplaceExpiredLeaseWithFreshOwnershipGeneration() {
+
+        Fixture first = createClaimedFixture();
+
+        shiftOwnershipTime(first, 400, 330);
+
+        var recovery =
+                findLeaseRecoveryCandidate(first);
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        assertNotEquals(
+                recovery.leaseId(),
+                currentRetryLeaseId(second)
+        );
+
+        assertEquals(
+                "ABANDONED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM execution_attempts
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        recovery.attemptRowId()
+                )
+        );
+
+        // The previous recovery candidate must
+        // never release the replacement lease.
+
+        assertFalse(
+                leaseRecovery.recover(recovery)
+        );
+
+        assertWorkerSlots(second, 1);
+
+        assertTrue(
+                grants.findGrant(first.request()).isEmpty()
+        );
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        assertTrue(
+                resultApplication.apply(
+                        findResultCandidate(report.reportId())
+                )
+        );
+
+        assertCompletedRetryGeneration(second, 2);
+    }
+
+    @Test
+    void shouldPreserveNewOwnershipWhenPreviousResultIsRetransmitted() {
+
+        Fixture first = createClaimedFixture();
+
+        var previousReport =
+                bindingTestReportForRetry(first);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        first.request().workerId(),
+                        previousReport
+                )
+        );
+
+        var original =
+                findResultCandidate(
+                        previousReport.reportId()
+                );
+
+        assertTrue(
+                resultApplication.apply(original)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        long workerVersionBefore =
+                workerVersion(second);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        first.request().workerId(),
+                        previousReport
+                )
+        );
+
+        assertFalse(
+                resultApplication.apply(original)
+        );
+
+        assertEquals(
+                workerVersionBefore,
+                workerVersion(second)
+        );
+
+        assertEquals(
+                "APPLIED",
+                discoveryReceiptStatus(
+                        previousReport.reportId()
+                )
+        );
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        assertTrue(
+                resultApplication.apply(
+                        findResultCandidate(report.reportId())
+                )
+        );
+
+        assertCompletedRetryGeneration(second, 2);
+    }
+
+    @Test
+    void shouldIncreaseFencingTokenAcrossMultipleRetries() {
+
+        Fixture first = createClaimedFixture();
+
+        var firstFailure =
+                receiveFailureCandidate(
+                        first,
+                        "TRANSIENT_FAILURE"
+                );
+
+        assertTrue(
+                resultApplication.apply(firstFailure)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        var secondFailure =
+                receiveFailureCandidate(
+                        second,
+                        "TIMED_OUT"
+                );
+
+        assertTrue(
+                resultApplication.apply(secondFailure)
+        );
+
+        Fixture third =
+                requeueAndClaimNextGeneration(second, 2L);
+
+        assertRetryOwnershipGeneration(
+                third,
+                3,
+                3L
+        );
+
+        assertFalse(
+                resultApplication.apply(firstFailure)
+        );
+
+        assertFalse(
+                resultApplication.apply(secondFailure)
+        );
+
+        assertWorkerSlots(third, 1);
+
+        assertEquals(
+                java.util.List.of(1L, 2L, 3L),
+
+                jdbc.queryForList(
+                        """
+                        SELECT fencing_token
+
+                        FROM execution_attempts
+
+                        WHERE execution_id = ?
+
+                        ORDER BY attempt_number
+                        """,
+
+                        Long.class,
+
+                        third.executionRowId()
+                )
+        );
+
+        var report =
+                receiveSuccessfulWorkerResult(third);
+
+        assertTrue(
+                resultApplication.apply(
+                        findResultCandidate(report.reportId())
+                )
+        );
+
+        assertCompletedRetryGeneration(third, 3);
+
+        assertEquals(
+                2L,
+
+                countRetryEvent(
+                        third,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+
+        assertEquals(
+                2L,
+
+                countRetryEvent(
+                        third,
+                        "EXECUTION_QUEUED"
+                )
+        );
+    }
+
+    @Test
+    void shouldStopCreatingOwnershipWhenRetryBudgetIsExhausted() {
+
+        Fixture first = createClaimedFixture();
+
+        // One initial attempt plus one retry.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET max_retries = 1
+
+                        WHERE id = ?
+                        """,
+
+                        first.executionRowId()
+                )
+        );
+
+        var firstFailure =
+                receiveFailureCandidate(
+                        first,
+                        "TRANSIENT_FAILURE"
+                );
+
+        assertTrue(
+                resultApplication.apply(firstFailure)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        var secondFailure =
+                receiveFailureCandidate(
+                        second,
+                        "TRANSIENT_FAILURE"
+                );
+
+        assertTrue(
+                resultApplication.apply(secondFailure)
+        );
+
+        assertEquals(
+                "DEAD_LETTER",
+                executionStatus(second)
+        );
+
+        assertWorkerSlots(second, 0);
+
+        assertEquals(
+                2L,
+                countAttempts(second)
+        );
+
+        assertEquals(
+                1L,
+                countLeases(second)
+        );
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        assertFalse(isDiscoverable(second));
+
+        assertTrue(
+                claims.claim(first.request()).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(second.request()).isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(second.request()).isEmpty()
+        );
+
+        assertEquals(
+                1L,
+
+                countRetryEvent(
+                        second,
+                        "EXECUTION_DEAD_LETTERED"
+                )
+        );
+    }
+
+    private Fixture requeueAndClaimNextGeneration(
+            Fixture previous,
+            long kafkaOffset
+    ) {
+
+        var retry =
+                findRetryCandidate(previous);
+
+        assertTrue(
+                retryService.advance(retry)
+        );
+
+        makeRetryDue(previous);
+
+        var due =
+                findRetryCandidate(previous);
+
+        assertTrue(
+                retryService.advance(due)
+        );
+
+        assertEquals(
+                "QUEUED",
+                executionStatus(previous)
+        );
+
+        assertWorkerSlots(previous, 0);
+
+        Long executionVersion = jdbc.queryForObject(
+                """
+                SELECT version
+
+                FROM job_executions
+
+                WHERE id = ?
+                """,
+
+                Long.class,
+
+                previous.executionRowId()
+        );
+
+        assertNotNull(executionVersion);
+
+        var request =
+                new DistributedDispatchEligibilityService
+                        .DispatchRequest(
+
+                                previous.executionRowId(),
+
+                                previous.executionId(),
+
+                                previous.jobId(),
+
+                                JobType.SIMULATION,
+
+                                executionVersion,
+
+                                previous.request().workerId(),
+
+                                previous.request()
+                                        .workerInstanceId()
+                        );
+
+        var dispatch =
+                dispatcher.dispatch(request)
+                        .orElseThrow();
+
+        UUID eventId =
+                dispatch.event().eventId();
+
+        assertNotEquals(
+                previous.request().assignmentEventId(),
+                eventId
+        );
+
+        /*
+         * Simulate Kafka delivery of the newly
+         * persisted assignment event.
+         *
+         * The dispatcher itself is real and creates
+         * the durable outbox event and OPEN intent.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        INSERT INTO worker_assignment_inbox (
+
+                            event_id,
+                            event_version,
+                            execution_id,
+                            job_id,
+                            worker_id,
+                            worker_instance_id,
+                            job_type,
+                            expected_execution_version,
+                            correlation_id,
+                            occurred_at,
+                            kafka_partition,
+                            kafka_offset,
+                            status
+                        )
+
+                        SELECT
+
+                            i.event_id,
+
+                            1,
+
+                            e.execution_id,
+
+                            e.job_id,
+
+                            w.worker_id,
+
+                            i.worker_instance_id,
+
+                            i.job_type,
+
+                            i.expected_execution_version,
+
+                            o.correlation_id,
+
+                            o.occurred_at,
+
+                            0,
+
+                            ?,
+
+                            'PENDING'
+
+                        FROM execution_assignment_intents i
+
+                        JOIN job_executions e
+                            ON e.id = i.execution_row_id
+
+                        JOIN workers w
+                            ON w.id = i.worker_registry_id
+
+                        JOIN outbox_events o
+                            ON o.event_id = i.event_id
+
+                        WHERE i.event_id = ?
+
+                          AND i.status = 'OPEN'
+                        """,
+
+                        kafkaOffset,
+
+                        eventId
+                )
+        );
+
+        Fixture next = new Fixture(
+
+                previous.jobId(),
+
+                previous.workerRegistryId(),
+
+                previous.executionRowId(),
+
+                previous.executionId(),
+
+                new ClaimRequest(
+                        eventId,
+                        previous.request().workerId(),
+                        previous.request().workerInstanceId()
+                )
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        eventId
+                )
+        );
+
+        var claim = claims.claim(
+                next.request()
+        ).orElseThrow();
+
+        assertEquals(
+                executionVersion + 1,
+
+                claim.executionVersion()
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        eventId
+                )
+        );
+
+        return next;
+    }
+
+    private com.taskmesh.common.execution.WorkerExecutionResult
+    bindingTestReportForRetry(Fixture fixture) {
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var outcome =
+                com.taskmesh.common.execution
+                        .HandlerExecutionOutcome.failure(
+
+                                com.taskmesh.common.execution
+                                        .JobHandlerException.Code
+                                        .TRANSIENT_FAILURE,
+
+                                "Controlled retry generation test"
+                        );
+
+        return com.taskmesh.common.execution
+                .WorkerExecutionResult.fromGrant(
+
+                        UUID.randomUUID(),
+
+                        grant,
+
+                        grant.startedAt(),
+
+                        outcome
+                );
+    }
+
+    private UUID currentRetryLeaseId(
+            Fixture fixture
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT lease_id
+
+                FROM execution_leases
+
+                WHERE execution_id = ?
+                """,
+
+                UUID.class,
+
+                fixture.executionRowId()
+        );
+    }
+
+    private void assertRetryOwnershipGeneration(
+            Fixture fixture,
+            int attemptNumber,
+            long fencingToken
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM job_executions e
+
+                        JOIN execution_attempts a
+                            ON a.execution_id = e.id
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN execution_assignment_intents i
+                            ON i.event_id =
+                               a.assignment_event_id
+
+                        WHERE e.id = ?
+
+                          AND e.status = 'RUNNING'
+
+                          AND e.attempt_count = ?
+
+                          AND a.attempt_number = ?
+
+                          AND a.status = 'RUNNING'
+
+                          AND a.completed_at IS NULL
+
+                          AND a.fencing_token = ?
+
+                          AND a.assignment_event_id = ?
+
+                          AND a.started_at = e.started_at
+
+                          AND l.status = 'ACTIVE'
+
+                          AND l.fencing_token =
+                              a.fencing_token
+
+                          AND l.released_at IS NULL
+
+                          AND l.acquired_at = a.started_at
+
+                          AND i.status = 'CLAIMED'
+
+                          AND i.expected_execution_version =
+                              e.version - 1
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        attemptNumber,
+
+                        attemptNumber,
+
+                        fencingToken,
+
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                (long) attemptNumber,
+
+                countAttempts(fixture)
+        );
+
+        assertEquals(
+                1L,
+
+                countLeases(fixture)
+        );
+
+        assertEquals(
+                (long) attemptNumber - 1,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts
+
+                        WHERE execution_id = ?
+
+                          AND attempt_number < ?
+
+                          AND status IN (
+                              'FAILED',
+                              'TIMED_OUT',
+                              'ABANDONED'
+                          )
+
+                          AND completed_at IS NOT NULL
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        attemptNumber
+                )
+        );
+
+        assertWorkerSlots(fixture, 1);
+
+        var grant =
+                grants.findGrant(
+                        fixture.request()
+                ).orElseThrow();
+
+        assertEquals(
+                attemptNumber,
+                grant.attemptNumber()
+        );
+
+        assertEquals(
+                fencingToken,
+                grant.fencingToken()
+        );
+    }
+
+    private void assertCompletedRetryGeneration(
+            Fixture fixture,
+            int attemptNumber
+    ) {
+
+        assertEquals(
+                "SUCCEEDED",
+                executionStatus(fixture)
+        );
+
+        assertWorkerSlots(fixture, 0);
+
+        assertEquals(
+                (long) attemptNumber,
+                countAttempts(fixture)
+        );
+
+        assertEquals(
+                1L,
+                countLeases(fixture)
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM execution_attempts a
+
+                        JOIN execution_leases l
+                            ON l.attempt_id = a.id
+
+                        JOIN worker_result_inbox r
+                            ON r.attempt_id = a.id
+
+                        JOIN job_executions e
+                            ON e.id = a.execution_id
+
+                        WHERE e.id = ?
+
+                          AND e.attempt_count = ?
+
+                          AND e.status = 'SUCCEEDED'
+
+                          AND a.attempt_number = ?
+
+                          AND a.status = 'SUCCEEDED'
+
+                          AND a.result_payload =
+                              r.result_payload
+
+                          AND e.result_payload =
+                              r.result_payload
+
+                          AND r.status = 'APPLIED'
+
+                          AND l.status = 'RELEASED'
+
+                          AND l.fencing_token =
+                              a.fencing_token
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId(),
+
+                        attemptNumber,
+
+                        attemptNumber
+                )
+        );
+
+        assertEquals(
+                (long) attemptNumber,
+
+                countOutboxEvents(fixture)
+        );
+
+        assertEquals(
+                1L,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_SUCCEEDED"
+                )
+        );
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        assertTrue(
+                resultDiscovery.discover(100, null)
+                        .candidates().isEmpty()
+        );
+
+        assertTrue(
+                leaseRecoveryDiscovery.discover(100)
+                        .isEmpty()
+        );
+    }
+
+
+    @Test
+    void shouldPreserveValidCurrentResultDuringReconciliation() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertResultDiagnosis(
+                candidate,
+                "CURRENT_OWNERSHIP"
+        );
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(candidate)
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(report.reportId())
+        );
+
+        assertOwnershipStillRunning(fixture);
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertResultDiagnosis(
+                candidate,
+                "STALE_OR_PROCESSED"
+        );
+
+        assertSuccessfullyApplied(fixture, candidate);
+    }
+
+    @Test
+    void shouldDiagnoseInvalidCompletionWithoutReleasingCapacity() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET finished_at =
+                                started_at
+                                + interval '301 seconds',
+
+                            version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        report.reportId()
+                )
+        );
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertResultDiagnosis(
+                candidate,
+                "INVALID_COMPLETION_TIME"
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(candidate)
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(report.reportId())
+        );
+
+        assertOwnershipStillRunning(fixture);
+    }
+
+    @Test
+    void shouldDiagnoseRetiredIncarnationWithoutChangingWorkerCapacity() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET instance_id = ?,
+
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        UUID.randomUUID(),
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        long versionBefore =
+                workerVersion(fixture);
+
+        assertResultDiagnosis(
+                candidate,
+                "RETIRED_WORKER_INCARNATION"
+        );
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(candidate)
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertEquals(
+                versionBefore,
+                workerVersion(fixture)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(report.reportId())
+        );
+    }
+
+    @Test
+    void shouldPreserveInconsistentCurrentGenerationForInvestigation() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate =
+                receiveFailureCandidate(
+                        fixture,
+                        "TRANSIENT_FAILURE"
+                );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        /*
+         * Synthetic inconsistent receipt disposition.
+         *
+         * The attempt is finalized, but the receipt
+         * has unexpectedly returned to PENDING.
+         *
+         * Reconciliation must not invent a new
+         * application or retry transition.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET status = 'PENDING',
+
+                            processed_at = NULL,
+
+                            version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        candidate.reportId()
+                )
+        );
+
+        var inconsistent =
+                findResultCandidate(candidate.reportId());
+
+        assertResultDiagnosis(
+                inconsistent,
+                "OWNERSHIP_INCONSISTENT"
+        );
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(
+                        inconsistent
+                )
+        );
+
+        assertTrue(
+                retryService.discover(100).isEmpty()
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(candidate.reportId())
+        );
+
+        assertEquals(
+                "FAILED",
+                executionStatus(fixture)
+        );
+
+        assertWorkerSlots(fixture, 0);
+    }
+
+    @Test
+    void shouldRejectSupersededHistoricalResultWithoutChangingReplacementOwnership() {
+
+        Fixture first = createClaimedFixture();
+
+        shiftOwnershipTime(first, 400, 330);
+
+        var recovery =
+                findLeaseRecoveryCandidate(first);
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        UUID historicalReportId =
+                insertSupersededResultFixture(
+                        first,
+                        recovery.attemptRowId()
+                );
+
+        var historical =
+                findResultCandidate(historicalReportId);
+
+        long workerVersionBefore =
+                workerVersion(second);
+
+        assertResultDiagnosis(
+                historical,
+                "SUPERSEDED_OWNERSHIP"
+        );
+
+        assertFalse(
+                resultApplication.apply(historical)
+        );
+
+        assertTrue(
+                resultReconciliation.rejectSuperseded(
+                        historical
+                )
+        );
+
+        assertRejectedHistoricalResult(historical);
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(
+                        historical
+                )
+        );
+
+        assertRejectedHistoricalResult(historical);
+
+        assertEquals(
+                workerVersionBefore,
+
+                workerVersion(second)
+        );
+
+        assertRetryOwnershipGeneration(second, 2, 2L);
+
+        var report =
+                receiveSuccessfulWorkerResult(second);
+
+        assertTrue(
+                resultApplication.apply(
+                        findResultCandidate(report.reportId())
+                )
+        );
+
+        assertCompletedRetryGeneration(second, 2);
+    }
+
+    @Test
+    void shouldRejectStaleReconciliationCandidateAndAcceptRefreshedCandidate() {
+
+        Fixture first = createClaimedFixture();
+
+        shiftOwnershipTime(first, 400, 330);
+
+        var recovery =
+                findLeaseRecoveryCandidate(first);
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        UUID reportId =
+                insertSupersededResultFixture(
+                        first,
+                        recovery.attemptRowId()
+                );
+
+        var stale =
+                findResultCandidate(reportId);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE worker_result_inbox
+
+                        SET version = version + 1
+
+                        WHERE report_id = ?
+                        """,
+
+                        reportId
+                )
+        );
+
+        assertResultDiagnosis(
+                stale,
+                "STALE_OR_PROCESSED"
+        );
+
+        assertFalse(
+                resultReconciliation.rejectSuperseded(stale)
+        );
+
+        assertEquals(
+                "PENDING",
+                discoveryReceiptStatus(reportId)
+        );
+
+        var refreshed =
+                findResultCandidate(reportId);
+
+        assertResultDiagnosis(
+                refreshed,
+                "SUPERSEDED_OWNERSHIP"
+        );
+
+        assertTrue(
+                resultReconciliation.rejectSuperseded(
+                        refreshed
+                )
+        );
+
+        assertRejectedHistoricalResult(refreshed);
+
+        assertRetryOwnershipGeneration(second, 2, 2L);
+    }
+
+    @Test
+    void shouldRejectPreviouslyUnreceivedLateReportAfterRetryClaim() {
+
+        Fixture first = createClaimedFixture();
+
+        shiftOwnershipTime(first, 60, 330);
+
+        /*
+         * Construct a genuine report from the
+         * original grant without submitting it.
+         */
+        var lateReport =
+                bindingTestReportForRetry(first);
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+
+                        SET expires_at =
+                                acquired_at
+                                + interval '30 seconds',
+
+                            version = version + 1
+
+                        WHERE execution_id = ?
+                        """,
+
+                        first.executionRowId()
+                )
+        );
+
+        var recovery =
+                findLeaseRecoveryCandidate(first);
+
+        assertTrue(
+                leaseRecovery.recover(recovery)
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        long workerVersionBefore =
+                workerVersion(second);
+
+        assertThrows(
+                WorkerResultReceiptService
+                        .OwnershipRejectedException.class,
+
+                () -> resultReceipts.receive(
+
+                        first.request().workerId(),
+
+                        lateReport
+                )
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+                        """,
+
+                        Long.class,
+
+                        lateReport.reportId()
+                )
+        );
+
+        assertEquals(
+                workerVersionBefore,
+                workerVersion(second)
+        );
+
+        assertRetryOwnershipGeneration(second, 2, 2L);
+    }
+
+    private void assertResultDiagnosis(
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    candidate,
+
+            String expected
+    ) {
+
+        assertEquals(
+                expected,
+
+                resultReconciliation.inspect(candidate)
+                        .name()
+        );
+    }
+
+    private UUID insertSupersededResultFixture(
+            Fixture previous,
+            long previousAttemptId
+    ) {
+
+        UUID reportId = UUID.randomUUID();
+
+        /*
+         * Synthetic historical receipt.
+         *
+         * A normal late report is rejected by
+         * WorkerResultReceiptService before insertion.
+         *
+         * This fixture models inconsistent durable
+         * data requiring reconciliation.
+         */
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        INSERT INTO worker_result_inbox (
+
+                            report_id,
+
+                            assignment_event_id,
+
+                            attempt_id,
+
+                            execution_row_id,
+
+                            worker_registry_id,
+
+                            worker_instance_id,
+
+                            fencing_token,
+
+                            execution_version,
+
+                            started_at,
+
+                            finished_at,
+
+                            reported_status,
+
+                            error_code,
+
+                            error_message
+                        )
+
+                        SELECT
+
+                            ?,
+
+                            a.assignment_event_id,
+
+                            a.id,
+
+                            a.execution_id,
+
+                            a.worker_id,
+
+                            a.worker_instance_id,
+
+                            a.fencing_token,
+
+                            i.expected_execution_version + 1,
+
+                            a.started_at,
+
+                            a.started_at,
+
+                            'FAILED',
+
+                            'TRANSIENT_FAILURE',
+
+                            'Synthetic superseded result fixture'
+
+                        FROM execution_attempts a
+
+                        JOIN execution_assignment_intents i
+                            ON i.event_id =
+                               a.assignment_event_id
+
+                        WHERE a.id = ?
+
+                          AND a.execution_id = ?
+
+                          AND a.status = 'ABANDONED'
+                        """,
+
+                        reportId,
+
+                        previousAttemptId,
+
+                        previous.executionRowId()
+                )
+        );
+
+        return reportId;
+    }
+
+    private void assertRejectedHistoricalResult(
+
+            DistributedWorkerResultDiscoveryService.Candidate
+                    candidate
+    ) {
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+
+                          AND status = 'REJECTED'
+
+                          AND rejection_reason =
+                              'SUPERSEDED_OWNERSHIP'
+
+                          AND processed_at >= received_at
+
+                          AND version = ?
+
+                          AND reported_status = 'FAILED'
+
+                          AND error_code =
+                              'TRANSIENT_FAILURE'
+
+                          AND fencing_token = ?
+                        """,
+
+                        Long.class,
+
+                        candidate.reportId(),
+
+                        candidate.receiptVersion() + 1,
+
+                        candidate.fencingToken()
+                )
+        );
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*)
+
+                        FROM audit_logs
+
+                        WHERE resource_type = 'EXECUTION'
+
+                          AND resource_id = ?
+
+                          AND action =
+                              'WORKER_RESULT_REJECTED'
+
+                          AND actor_identifier =
+                              'taskmesh-distributed-result-reconciler'
+
+                          AND metadata ->> 'reportId' = ?
+                        """,
+
+                        Long.class,
+
+                        candidate.executionId().toString(),
+
+                        candidate.reportId().toString()
+                )
         );
     }
 

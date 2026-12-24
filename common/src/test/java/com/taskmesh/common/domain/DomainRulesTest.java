@@ -150,7 +150,8 @@ class DomainRulesTest {
 
         boolean terminal =
                 status == OutboxStatus.PUBLISHED
-                        || status == OutboxStatus.FAILED;
+                        || status == OutboxStatus.FAILED
+                        || status == OutboxStatus.SUPPRESSED;
 
         assertEquals(
                 terminal,

@@ -22,13 +22,37 @@ public class OutboxClaimService {
                 WHERE e.status = 'PENDING'
                   AND e.next_attempt_at <= statement_timestamp()
                   AND e.publish_attempts < e.max_publish_attempts
+
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM execution_assignment_intents i
+                      WHERE i.event_id = e.event_id
+                        AND e.event_type =
+                            'EXECUTION_ASSIGNMENT_REQUESTED'
+                        AND (
+                            i.status IN (
+                                'EXPIRED',
+                                'OBSOLETE'
+                            )
+                            OR
+                            (
+                                i.status = 'OPEN'
+                                AND i.expires_at <=
+                                    statement_timestamp()
+                            )
+                        )
+                  )
+
                   AND NOT EXISTS (
                       SELECT 1
                       FROM outbox_events earlier
                       WHERE earlier.aggregate_type = e.aggregate_type
                         AND earlier.aggregate_id = e.aggregate_id
                         AND earlier.id < e.id
-                        AND earlier.status <> 'PUBLISHED'
+                        AND earlier.status NOT IN (
+                            'PUBLISHED',
+                            'SUPPRESSED'
+                        )
                   )
                 ORDER BY e.next_attempt_at, e.id
                 LIMIT ?
