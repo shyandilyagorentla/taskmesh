@@ -250,6 +250,57 @@ public class SecurityConfig {
                                         "ADMIN", "OPERATOR"
                                 )
 
+                                .requestMatchers(
+                                        HttpMethod.POST,
+                                        "/api/dependencies"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.PUT,
+                                        "/api/dependencies/*"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.GET,
+                                        "/api/dependencies/*",
+                                        "/api/jobs/*/dependencies"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR", "VIEWER"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.POST,
+                                        "/api/workflows"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.GET,
+                                        "/api/workflows",
+                                        "/api/workflows/*",
+                                        "/api/workflows/*/graph"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR", "VIEWER"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.POST,
+                                        "/api/workflows/*/cancel"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR"
+                                )
+
                                 .anyRequest()
                                 .denyAll()
                 );

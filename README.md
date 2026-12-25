@@ -294,3 +294,51 @@ Verification:
 See [Phase 12 documentation](docs/phase-12.md)
 for implementation details, configuration,
 verification results and limitations.
+
+<!-- PHASE-13-CHECKPOINT -->
+
+## Durable Workflow Orchestration — Phase 13
+
+TaskMesh supports durable dependency-aware workflows
+on top of its distributed execution runtime.
+
+### Workflow capabilities
+
+- Directed acyclic dependency graphs.
+- ON_SUCCESS and ON_COMPLETION dependencies.
+- Deterministic topological ordering.
+- Cycle detection and concurrent graph protection.
+- Durable workflow snapshots.
+- Idempotent workflow creation.
+- Automatic dependency satisfaction and node release.
+- Parallel distributed execution.
+- Transitive failure propagation.
+- Automatic retry integration.
+- Version-aware workflow cancellation.
+- Distributed worker result cancellation precedence.
+- Durable backend restart recovery.
+- Transactional auditing and Kafka lifecycle events.
+
+### Verified engineering results
+
+| Metric | Result |
+| --- | ---: |
+| Common tests | 348 |
+| Backend tests | 1796 |
+| Worker tests | 266 |
+| Frontend tests | 19 |
+| Total automated tests | 2429 |
+| New Phase 13 tests | 204 |
+| Successful database migrations | 23 |
+| Live workflow scenarios | 8 |
+| Distributed executions | 14 |
+| Execution attempts | 17 |
+| Applied worker results | 16 |
+| Test failures | 0 |
+| Test errors | 0 |
+| Skipped tests | 0 |
+
+Detailed architecture, workflow state machines,
+REST APIs, configuration and verification boundaries
+are available in the
+[Phase 13 documentation](docs/phase-13.md).

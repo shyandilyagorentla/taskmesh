@@ -310,8 +310,22 @@ public class WorkerResultReceiptService {
                 FROM job_executions
                 WHERE execution_id = ?
                   AND job_id = ?
-                  AND status = 'RUNNING'
-                  AND version = ?
+                  AND status IN (
+                      'RUNNING',
+                      'CANCEL_REQUESTED'
+                  )
+
+                  AND (
+                      status = 'RUNNING'
+                      OR cancellation_requested_at IS NOT NULL
+                  )
+
+                  AND version - CASE
+                      WHEN status = 'CANCEL_REQUESTED'
+                          THEN 1
+                      ELSE 0
+                  END = ?
+
                   AND attempt_count = ?
                   AND started_at = ?
                 FOR UPDATE
@@ -379,7 +393,12 @@ public class WorkerResultReceiptService {
                                 AND i.job_type = e.job_type
 
                                 AND i.expected_execution_version =
-                                    e.version - 1
+                                    e.version - 1 - CASE
+                                        WHEN e.status =
+                                            'CANCEL_REQUESTED'
+                                            THEN 1
+                                        ELSE 0
+                                    END
 
                                 AND i.status = 'CLAIMED'
                           )

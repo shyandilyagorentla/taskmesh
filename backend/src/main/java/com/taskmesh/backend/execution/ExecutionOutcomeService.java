@@ -109,14 +109,36 @@ public class ExecutionOutcomeService {
         Map<String, Object> previous =
                 snapshot(execution);
 
+        boolean cancellationRequested =
+                execution.getStatus()
+                        == ExecutionStatus.CANCEL_REQUESTED;
+
+        if (cancellationRequested
+                && finishedAt.isBefore(
+                        execution.getCancellationRequestedAt()
+                )) {
+
+            finishedAt =
+                    execution.getCancellationRequestedAt();
+        }
+
         boolean rejectedResult =
-                outcome.successful()
+                !cancellationRequested
+                && outcome.successful()
                 && !resultValidator.isValid(
                         outcome.result()
                 );
 
         HandlerExecutionOutcome effective =
-                rejectedResult
+                cancellationRequested
+
+                        ? HandlerExecutionOutcome.failure(
+                                JobHandlerException.Code.CANCELLED,
+                                "Workflow cancellation requested"
+                        )
+
+                        : rejectedResult
+
                         ? HandlerExecutionOutcome.failure(
                                 JobHandlerException.Code.PERMANENT_FAILURE,
                                 "Result payload rejected"
@@ -176,8 +198,21 @@ public class ExecutionOutcomeService {
                 && execution.getExecutionEngine()
                     == ExecutionEngine.LOCAL
 
-                && execution.getStatus()
-                    == ExecutionStatus.RUNNING
+                && (
+                        execution.getStatus()
+                            == ExecutionStatus.RUNNING
+
+                        || (
+                            execution.getStatus()
+                                == ExecutionStatus.CANCEL_REQUESTED
+
+                            && execution.getTriggerType()
+                                == TriggerType.DEPENDENCY
+
+                            && execution.getCancellationRequestedAt()
+                                != null
+                        )
+                )
 
                 && Objects.equals(
                         execution.getId(),
@@ -194,9 +229,23 @@ public class ExecutionOutcomeService {
                         claim.jobId()
                 )
 
-                && Objects.equals(
-                        execution.getVersion(),
-                        claim.version()
+                && (
+                        execution.getStatus()
+                            == ExecutionStatus.RUNNING
+
+                        ? Objects.equals(
+                                execution.getVersion(),
+                                claim.version()
+                        )
+
+                        : claim.version() != null
+
+                          && claim.version() < Long.MAX_VALUE
+
+                          && Objects.equals(
+                                execution.getVersion(),
+                                claim.version() + 1
+                          )
                 )
 
                 && execution.getAttemptCount()
@@ -231,13 +280,17 @@ public class ExecutionOutcomeService {
             Instant finishedAt
     ) {
 
-        execution.transitionTo(
-                ExecutionStatus.CANCEL_REQUESTED
-        );
+        if (execution.getStatus()
+                == ExecutionStatus.RUNNING) {
 
-        execution.setCancellationRequestedAt(
-                finishedAt
-        );
+            execution.transitionTo(
+                    ExecutionStatus.CANCEL_REQUESTED
+            );
+
+            execution.setCancellationRequestedAt(
+                    finishedAt
+            );
+        }
 
         execution.transitionTo(
                 ExecutionStatus.CANCELLED

@@ -14324,4 +14324,164 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    @Test
+    void shouldReceiveSuccessfulResultAfterCancellationRequest() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var grant = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var outcome =
+                com.taskmesh.common.execution
+                        .HandlerExecutionOutcome.success(
+                                com.taskmesh.common.execution
+                                        .JobHandlerResult.success(
+                                                java.util.Map.of(
+                                                        "status",
+                                                        "completed",
+                                                        "processedRecords",
+                                                        42
+                                                )
+                                        )
+                        );
+
+        var report =
+                com.taskmesh.common.execution
+                        .WorkerExecutionResult.fromGrant(
+                                java.util.UUID.randomUUID(),
+                                grant,
+                                grant.startedAt(),
+                                outcome
+                        );
+
+        requestResultCancellation(fixture);
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        var candidate = findResultCandidate(
+                report.reportId()
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                2L
+        );
+
+        assertEquals(
+                WorkerResultReceiptService
+                        .Disposition.DURABLE_DUPLICATE,
+
+                resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+    }
+
+    @Test
+    void shouldRejectResultAfterUnrelatedAdditionalVersionChange() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var report = bindingTestReport(fixture);
+
+        requestResultCancellation(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET version = version + 1
+
+                        WHERE id = ?
+                        """,
+                        fixture.executionRowId()
+                )
+        );
+
+        assertThrows(
+                WorkerResultReceiptService
+                        .OwnershipRejectedException.class,
+
+                () -> resultReceipts.receive(
+                        fixture.request().workerId(),
+                        report
+                )
+        );
+
+        assertEquals(
+                0L,
+                bindingResultCount(report.attemptId())
+        );
+    }
+
+    @Test
+    void shouldRejectResultClaimingCancellationVersionAsOwnershipVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var original = bindingTestReport(fixture);
+
+        requestResultCancellation(fixture);
+
+        var invalid =
+                new com.taskmesh.common.execution
+                        .WorkerExecutionResult(
+                                java.util.UUID.randomUUID(),
+                                original.assignmentEventId(),
+                                original.executionId(),
+                                original.jobId(),
+                                original.attemptId(),
+                                original.attemptNumber(),
+                                original.workerId(),
+                                original.workerInstanceId(),
+                                original.fencingToken(),
+                                original.executionVersion() + 1,
+                                original.startedAt(),
+                                original.finishedAt(),
+                                original.outcome()
+                        );
+
+        assertThrows(
+                WorkerResultReceiptService
+                        .OwnershipRejectedException.class,
+
+                () -> resultReceipts.receive(
+                        fixture.request().workerId(),
+                        invalid
+                )
+        );
+
+        assertEquals(
+                0L,
+                bindingResultCount(original.attemptId())
+        );
+    }
+
 }
