@@ -23,12 +23,6 @@ import static org.mockito.Mockito.*;
 
 class WorkerCandidateSelectionServiceTest {
 
-    private static final List<WorkerStatus> STATUSES =
-            List.of(
-                    WorkerStatus.ONLINE,
-                    WorkerStatus.BUSY
-            );
-
     private static final JobType JOB_TYPE =
             JobType.SIMULATION;
 
@@ -76,8 +70,8 @@ class WorkerCandidateSelectionServiceTest {
     ) {
 
         when(
-                workers.findWorkersWithAvailableCapacity(
-                        STATUSES,
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
                         PageRequest.of(0, limit)
                 )
         ).thenReturn(List.of(candidates));
@@ -288,8 +282,8 @@ class WorkerCandidateSelectionServiceTest {
 
         assertTrue(result.windowMayBeTruncated());
 
-        verify(workers).findWorkersWithAvailableCapacity(
-                STATUSES,
+        verify(workers).findEligibleWorkersForJobType(
+                JOB_TYPE.name(),
                 PageRequest.of(0, 2)
         );
     }
@@ -319,8 +313,8 @@ class WorkerCandidateSelectionServiceTest {
     void shouldPropagateDatabaseFailure() {
 
         when(
-                workers.findWorkersWithAvailableCapacity(
-                        STATUSES,
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
                         PageRequest.of(0, 10)
                 )
         ).thenThrow(
@@ -336,4 +330,296 @@ class WorkerCandidateSelectionServiceTest {
 
         verifyNoInteractions(availability);
     }
+
+    @Test
+    void shouldContinueSearchingPastUnavailableWorkers() {
+
+        var missing = worker("missing");
+        var closed = worker("closed");
+        var healthy = worker("healthy");
+
+        discover(2, missing, closed);
+
+        when(
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(1, 2)
+                )
+        ).thenReturn(List.of(healthy));
+
+        unavailable(missing, PRESENCE_MISSING);
+        unavailable(closed, ADMISSION_CLOSED);
+
+        available(healthy, 4);
+
+        var result = service.select(JOB_TYPE, 2);
+
+        assertEquals(1, result.candidates().size());
+
+        assertEquals(
+                healthy.getWorkerId(),
+                result.candidates().getFirst().workerId()
+        );
+
+        assertEquals(3, result.examined());
+
+        assertEquals(2, result.rejected());
+
+        assertEquals(0, result.presenceLookupFailures());
+
+        assertFalse(result.windowMayBeTruncated());
+
+        verify(workers, never())
+                .findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(2, 2)
+                );
+    }
+
+
+    @Test
+    void shouldStopAtMaximumWorkerSearchPages() {
+
+        var first = worker("first");
+        var second = worker("second");
+        var third = worker("third");
+
+        discover(1, first);
+
+        when(
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(1, 1)
+                )
+        ).thenReturn(List.of(second));
+
+        when(
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(2, 1)
+                )
+        ).thenReturn(List.of(third));
+
+        unavailable(first, PRESENCE_MISSING);
+
+        unavailable(second, RESULT_CAPACITY_EXHAUSTED);
+
+        unavailable(third, PRESENCE_LOOKUP_FAILED);
+
+        var result = service.select(JOB_TYPE, 1);
+
+        assertTrue(result.candidates().isEmpty());
+
+        assertEquals(3, result.examined());
+
+        assertEquals(3, result.rejected());
+
+        assertEquals(1, result.presenceLookupFailures());
+
+        assertTrue(result.windowMayBeTruncated());
+
+        verify(workers, times(3))
+                .findEligibleWorkersForJobType(
+                        eq(JOB_TYPE.name()),
+                        any(PageRequest.class)
+                );
+
+        verify(workers, never())
+                .findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(3, 1)
+                );
+    }
+
+
+    @Test
+    void shouldAvoidDuplicateWorkerEvaluationAcrossPages() {
+
+        var repeated = worker("repeated");
+        var missing = worker("missing");
+        var healthy = worker("healthy");
+
+        discover(2, repeated, missing);
+
+        when(
+                workers.findEligibleWorkersForJobType(
+                        JOB_TYPE.name(),
+                        PageRequest.of(1, 2)
+                )
+        ).thenReturn(
+                List.of(repeated, healthy)
+        );
+
+        available(repeated, 1);
+        unavailable(missing, PRESENCE_MISSING);
+        available(healthy, 4);
+
+        var result = service.select(JOB_TYPE, 2);
+
+        assertEquals(
+                List.of("healthy", "repeated"),
+
+                result.candidates()
+                        .stream()
+                        .map(
+                                WorkerCandidateSelectionService
+                                        .Candidate::workerId
+                        )
+                        .toList()
+        );
+
+        assertEquals(3, result.examined());
+
+        assertEquals(1, result.rejected());
+
+        assertTrue(result.windowMayBeTruncated());
+
+        verify(availability, times(1))
+                .evaluateRegisteredWorker(
+                        repeated,
+                        JOB_TYPE
+                );
+
+        verify(availability, times(1))
+                .evaluateRegisteredWorker(
+                        healthy,
+                        JOB_TYPE
+                );
+    }
+
+
+    @Test
+    void shouldCalculateEffectiveDispatchSlots() {
+
+        assertEquals(
+                4,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(4, 0)
+        );
+
+        assertEquals(
+                3,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(5, 2)
+        );
+
+        assertEquals(
+                0,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(2, 2)
+        );
+
+        assertEquals(
+                0,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(2, 8)
+        );
+
+        assertEquals(
+                0,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(
+                                64,
+                                Long.MAX_VALUE
+                        )
+        );
+
+        assertEquals(
+                0,
+
+                WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(0, 0)
+        );
+    }
+
+
+    @Test
+    void shouldRejectNegativeDispatchCapacityValues() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(-1, 0)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+
+                () -> WorkerCandidateSelectionService
+                        .effectiveDispatchSlots(4, -1)
+        );
+    }
+
+
+    @Test
+    void shouldRankWorkersAfterOutstandingAssignmentAccounting() {
+
+        var first = worker("worker-a");
+
+        var second = worker("worker-b");
+
+        discover(10, first, second);
+
+        available(first, 4);
+
+        available(second, 2);
+
+        var count = mock(
+                WorkerRepository.OpenAssignmentCount.class
+        );
+
+        when(count.getWorkerInstanceId())
+                .thenReturn(
+                        first.getInstanceId().toString()
+                );
+
+        when(count.getOutstandingCount())
+                .thenReturn(3L);
+
+        when(
+                workers.countOpenAssignmentsForWorkers(
+                        List.of(
+                                first.getInstanceId(),
+                                second.getInstanceId()
+                        )
+                )
+        ).thenReturn(List.of(count));
+
+        var result = service.select(JOB_TYPE, 10);
+
+        assertEquals(
+                List.of("worker-b", "worker-a"),
+
+                result.candidates()
+                        .stream()
+                        .map(
+                                WorkerCandidateSelectionService
+                                        .Candidate::workerId
+                        )
+                        .toList()
+        );
+
+        assertEquals(
+                List.of(2, 1),
+
+                result.candidates()
+                        .stream()
+                        .map(
+                                WorkerCandidateSelectionService
+                                        .Candidate::availableSlots
+                        )
+                        .toList()
+        );
+
+        assertEquals(2, result.examined());
+
+        assertEquals(0, result.rejected());
+    }
+
 }

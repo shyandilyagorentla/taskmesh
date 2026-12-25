@@ -4887,4 +4887,370 @@ class DistributedExecutionClaimConcurrencyTest {
         }
     }
 
+
+    @Test
+    void shouldBoundSixConcurrentDispatchesToTwoSlots()
+            throws Exception {
+
+        WorkerFixture worker =
+                createTwoSlotCapacityWorker();
+
+        List<ExecutionFixture> contenders =
+                new ArrayList<>();
+
+        for (int index = 0; index < 6; index++) {
+
+            contenders.add(createExecution());
+        }
+
+        var pool = Executors.newFixedThreadPool(6);
+
+        var ready = new CountDownLatch(6);
+
+        var start = new CountDownLatch(1);
+
+        try {
+
+            List<java.util.concurrent.Future<Boolean>>
+                    results = new ArrayList<>();
+
+            for (ExecutionFixture execution
+                    : contenders) {
+
+                var request = dispatchRequestFor(
+                        worker,
+                        execution
+                );
+
+                results.add(
+                        pool.submit(() -> {
+
+                            ready.countDown();
+
+                            assertTrue(
+                                    start.await(
+                                            10,
+                                            TimeUnit.SECONDS
+                                    )
+                            );
+
+                            return transactions.execute(
+                                    status -> {
+
+                                        configureTimeouts();
+
+                                        return dispatcher
+                                                .dispatch(request)
+                                                .isPresent();
+                                    }
+                            );
+                        })
+                );
+            }
+
+            assertTrue(
+                    ready.await(
+                            10,
+                            TimeUnit.SECONDS
+                    )
+            );
+
+            start.countDown();
+
+            int accepted = 0;
+
+            for (int index = 0;
+                    index < results.size();
+                    index++) {
+
+                boolean dispatched =
+                        results.get(index).get(
+                                25,
+                                TimeUnit.SECONDS
+                        );
+
+                ExecutionFixture execution =
+                        contenders.get(index);
+
+                if (dispatched) {
+
+                    accepted++;
+
+                    assertDispatchPair(
+                            worker,
+                            execution
+                    );
+
+                } else {
+
+                    assertNoDispatch(execution);
+                }
+
+                assertEquals(
+                        0L,
+                        countAttempts(execution)
+                );
+
+                assertEquals(
+                        0L,
+                        countLeases(execution)
+                );
+            }
+
+            assertEquals(2, accepted);
+
+            assertEquals(
+                    2L,
+                    openDispatchCount(worker)
+            );
+
+            assertEquals(
+                    0,
+                    activeJobs(worker)
+            );
+
+            assertEquals(
+                    0L,
+                    workerVersion(worker)
+            );
+
+        } finally {
+
+            start.countDown();
+
+            pool.shutdownNow();
+
+            assertTrue(
+                    pool.awaitTermination(
+                            30,
+                            TimeUnit.SECONDS
+                    )
+            );
+        }
+    }
+
+
+    @Test
+    void shouldPreventDispatchAfterCompetingClaimConsumesCapacity()
+            throws Exception {
+
+        WorkerFixture worker = createWorker();
+
+        ExecutionFixture assigned =
+                createExecution();
+
+        ClaimRequest claim = createAssignment(
+                worker,
+                assigned
+        );
+
+        ExecutionFixture queued =
+                createExecution();
+
+        var dispatch = dispatchRequestFor(
+                worker,
+                queued
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(worker)
+        );
+
+        var result = raceOperations(
+
+                () -> claims.claim(claim)
+                        .isPresent(),
+
+                () -> dispatcher.dispatch(dispatch)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertFalse(result.secondAccepted());
+
+        assertOwner(
+                worker,
+                assigned,
+                claim
+        );
+
+        assertNoDispatch(queued);
+
+        assertEquals(
+                1,
+                activeJobs(worker)
+        );
+
+        assertEquals(
+                0L,
+                openDispatchCount(worker)
+        );
+
+        assertEquals(
+                0L,
+                countAttempts(queued)
+        );
+
+        assertEquals(
+                0L,
+                countLeases(queued)
+        );
+    }
+
+
+    @Test
+    void shouldPreserveCapacityWhenDispatchCommitsBeforeClaim()
+            throws Exception {
+
+        WorkerFixture worker =
+                createTwoSlotCapacityWorker();
+
+        ExecutionFixture assigned =
+                createExecution();
+
+        ClaimRequest claim = createAssignment(
+                worker,
+                assigned
+        );
+
+        ExecutionFixture queued =
+                createExecution();
+
+        var dispatch = dispatchRequestFor(
+                worker,
+                queued
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(worker)
+        );
+
+        var result = raceOperations(
+
+                () -> dispatcher.dispatch(dispatch)
+                        .isPresent(),
+
+                () -> claims.claim(claim)
+                        .isPresent(),
+
+                false
+        );
+
+        assertTrue(result.firstAccepted());
+
+        assertTrue(result.secondAccepted());
+
+        assertOwner(
+                worker,
+                assigned,
+                claim
+        );
+
+        assertDispatchPair(
+                worker,
+                queued
+        );
+
+        assertEquals(
+                1,
+                activeJobs(worker)
+        );
+
+        assertEquals(
+                1L,
+                openDispatchCount(worker)
+        );
+
+        assertEquals(
+                2L,
+
+                activeJobs(worker)
+                        + openDispatchCount(worker)
+        );
+
+        // One running execution and one outstanding
+        // assignment occupy the complete worker budget.
+
+        ExecutionFixture excess =
+                createExecution();
+
+        assertTrue(
+                dispatcher.dispatch(
+                        dispatchRequestFor(
+                                worker,
+                                excess
+                        )
+                ).isEmpty()
+        );
+
+        assertNoDispatch(excess);
+
+        assertEquals(
+                0L,
+                countAttempts(excess)
+        );
+
+        assertEquals(
+                0L,
+                countLeases(excess)
+        );
+
+        assertEquals(
+                2L,
+
+                activeJobs(worker)
+                        + openDispatchCount(worker)
+        );
+    }
+
+
+    private WorkerFixture createTwoSlotCapacityWorker() {
+
+        WorkerFixture worker = createWorker();
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET max_concurrent_jobs = 2
+
+                        WHERE id = ?
+                          AND active_jobs = 0
+                        """,
+
+                        worker.id()
+                )
+        );
+
+        var snapshot =
+                new WorkerPresenceSnapshot(
+                        worker.workerId(),
+                        worker.instanceId(),
+                        2L,
+                        2,
+                        0,
+                        4,
+                        0,
+                        true
+                );
+
+        assertEquals(
+                WorkerPresenceRedisRepository
+                        .UpdateResult.ACCEPTED,
+
+                presence.update(snapshot, 60)
+        );
+
+        return worker;
+    }
+
 }

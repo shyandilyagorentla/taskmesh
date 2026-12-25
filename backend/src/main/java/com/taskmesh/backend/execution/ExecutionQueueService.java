@@ -5,6 +5,8 @@ import com.taskmesh.common.domain.ExecutionStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -28,13 +30,30 @@ public class ExecutionQueueService {
 
     private final ExecutionLifecycleService lifecycleService;
 
+    private final boolean agingEnabled;
+
     public ExecutionQueueService(
             JdbcTemplate jdbcTemplate,
             ExecutionLifecycleService lifecycleService
     ) {
 
+        this(jdbcTemplate, lifecycleService, false);
+    }
+
+    @Autowired
+    public ExecutionQueueService(
+            JdbcTemplate jdbcTemplate,
+            ExecutionLifecycleService lifecycleService,
+
+            @Value("${taskmesh.execution.priority-aging.enabled:true}")
+            boolean agingEnabled
+    ) {
+
         this.jdbcTemplate = jdbcTemplate;
+
         this.lifecycleService = lifecycleService;
+
+        this.agingEnabled = agingEnabled;
     }
 
     private record Candidate(
@@ -477,6 +496,34 @@ public class ExecutionQueueService {
             int limit
     ) {
 
+        boolean ageQueued = agingEnabled
+                && status == ExecutionStatus.QUEUED;
+
+        String agingJoin = ageQueued
+
+                ? """
+                  CROSS JOIN (
+                      SELECT CAST(? AS timestamptz)
+                          AS reference_time
+                  ) aging
+                  """
+
+                : "";
+
+        String weightSql = ageQueued
+
+                ? ExecutionPriorityAgingPolicy
+                        .EFFECTIVE_WEIGHT_SQL
+
+                : "e.priority_weight";
+
+        String timeSql = ageQueued
+
+                ? ExecutionPriorityAgingPolicy
+                        .ELIGIBLE_SINCE_SQL
+
+                : "e.available_at";
+
         return jdbcTemplate.query(
                 """
                 SELECT
@@ -485,6 +532,7 @@ public class ExecutionQueueService {
                 FROM job_executions e
                 JOIN jobs j
                     ON j.id = e.job_id
+                %s
                 WHERE e.status = ?
                   AND j.status = 'ACTIVE'
                   AND e.available_at <= ?
@@ -535,11 +583,15 @@ public class ExecutionQueueService {
                       OR e.queued_at <= ?
                   )
                 ORDER BY
-                    e.priority_weight DESC,
-                    e.available_at ASC,
+                    %s DESC,
+                    %s ASC,
                     e.id ASC
                 LIMIT ?
-                """,
+                """.formatted(
+                        agingJoin,
+                        weightSql,
+                        timeSql
+                ),
                 statement -> {
 
                     OffsetDateTime timestamp =
@@ -548,10 +600,35 @@ public class ExecutionQueueService {
                                     ZoneOffset.UTC
                             );
 
-                    statement.setString(1, status.name());
-                    statement.setObject(2, timestamp);
-                    statement.setObject(3, timestamp);
-                    statement.setInt(4, limit);
+                    int index = 1;
+
+                    if (ageQueued) {
+
+                        statement.setObject(
+                                index++,
+                                timestamp
+                        );
+                    }
+
+                    statement.setString(
+                            index++,
+                            status.name()
+                    );
+
+                    statement.setObject(
+                            index++,
+                            timestamp
+                    );
+
+                    statement.setObject(
+                            index++,
+                            timestamp
+                    );
+
+                    statement.setInt(
+                            index,
+                            limit
+                    );
                 },
                 (row, number) -> new Candidate(
                         row.getLong("job_id"),

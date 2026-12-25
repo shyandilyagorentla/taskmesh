@@ -1626,4 +1626,307 @@ class DistributedExecutionCandidateMatchingServiceTest {
 
         return executionRowId;
     }
+
+    @Test
+    void shouldFilterIncompatibleWorkersBeforeSearchLimit() {
+
+        // Earlier incompatible workers must not
+        // consume the compatible search window.
+
+        for (int index = 0; index < 5; index++) {
+
+            var worker = createWorker(
+                    "incompatible-" + index,
+                    JobType.CHECKSUM,
+                    4,
+                    0
+            );
+
+            publish(worker, 0, 4, 0, true);
+        }
+
+        var compatible = createWorker(
+                "compatible",
+                JobType.SIMULATION,
+                4,
+                1
+        );
+
+        publish(compatible, 1, 4, 0, true);
+
+        var result = matching.match(
+                candidate(JobType.SIMULATION),
+                2
+        );
+
+        assertEquals(
+                List.of(compatible.workerId()),
+                workerIds(result)
+        );
+
+        assertEquals(
+                1,
+                result.selection().examined()
+        );
+
+        assertEquals(
+                0,
+                result.selection().rejected()
+        );
+
+        assertFalse(result.searchMayBeIncomplete());
+
+        assertEquals(
+                3,
+                result.preferredWorker()
+                        .orElseThrow()
+                        .availableSlots()
+        );
+    }
+
+
+    @Test
+    void shouldReturnEmptyWindowWhenNoWorkersSupportJobType() {
+
+        var checksum = createWorker(
+                "checksum-only",
+                JobType.CHECKSUM,
+                4,
+                0
+        );
+
+        var simulation = createWorker(
+                "simulation-only",
+                JobType.SIMULATION,
+                4,
+                0
+        );
+
+        publish(checksum, 0, 4, 0, true);
+
+        publish(simulation, 0, 4, 0, true);
+
+        var result = matching.match(
+                candidate(JobType.HEALTH_CHECK),
+                1
+        );
+
+        assertFalse(result.hasCandidates());
+
+        assertEquals(
+                0,
+                result.selection().examined()
+        );
+
+        assertEquals(
+                0,
+                result.selection().rejected()
+        );
+
+        assertFalse(result.searchMayBeIncomplete());
+    }
+
+
+    @Test
+    void shouldDiscoverWorkerSupportingMultipleJobTypes() {
+
+        var incompatible = createWorker(
+                "health-only",
+                JobType.HEALTH_CHECK,
+                4,
+                0
+        );
+
+        var compatible = createWorker(
+                "multi-capability",
+                JobType.SIMULATION,
+                4,
+                0
+        );
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET supported_job_types =
+                            '["SIMULATION", "CHECKSUM"]'::jsonb
+
+                        WHERE id = ?
+                        """,
+
+                        compatible.registryId()
+                )
+        );
+
+        entityManager.clear();
+
+        publish(incompatible, 0, 4, 0, true);
+
+        publish(compatible, 0, 4, 0, true);
+
+        for (JobType type : List.of(
+                JobType.SIMULATION,
+                JobType.CHECKSUM
+        )) {
+
+            var result = matching.match(
+                    candidate(type),
+                    1
+            );
+
+            assertEquals(
+                    List.of(compatible.workerId()),
+                    workerIds(result)
+            );
+
+            assertEquals(
+                    1,
+                    result.selection().examined()
+            );
+
+            assertEquals(
+                    compatible.instanceId(),
+
+                    result.preferredWorker()
+                            .orElseThrow()
+                            .workerInstanceId()
+            );
+        }
+    }
+
+
+    @Test
+    void shouldDiscoverLiveWorkerBeyondUnavailableFirstPage() {
+
+        createWorker(
+                "missing-presence",
+                JobType.SIMULATION,
+                4,
+                0
+        );
+
+        var closed = createWorker(
+                "closed-admission",
+                JobType.SIMULATION,
+                4,
+                0
+        );
+
+        publish(closed, 0, 4, 0, false);
+
+        var healthy = createWorker(
+                "available-worker",
+                JobType.SIMULATION,
+                4,
+                1
+        );
+
+        publish(healthy, 1, 4, 0, true);
+
+        var result = matching.match(
+                candidate(JobType.SIMULATION),
+                2
+        );
+
+        assertEquals(
+                List.of(healthy.workerId()),
+                workerIds(result)
+        );
+
+        assertEquals(
+                3,
+                result.selection().examined()
+        );
+
+        assertEquals(
+                2,
+                result.selection().rejected()
+        );
+
+        assertEquals(
+                0,
+                result.selection().presenceLookupFailures()
+        );
+
+        assertFalse(result.searchMayBeIncomplete());
+
+        assertEquals(
+                3,
+                result.preferredWorker()
+                        .orElseThrow()
+                        .availableSlots()
+        );
+    }
+
+
+    @Test
+    void shouldRespectBoundedSearchWhenLiveWorkerIsBeyondBudget() {
+
+        for (int index = 0; index < 6; index++) {
+
+            createWorker(
+                    "unavailable-" + index,
+                    JobType.SIMULATION,
+                    4,
+                    0
+            );
+        }
+
+        var healthy = createWorker(
+                "beyond-budget",
+                JobType.SIMULATION,
+                4,
+                1
+        );
+
+        publish(healthy, 1, 4, 0, true);
+
+        var limited = matching.match(
+                candidate(JobType.SIMULATION),
+                2
+        );
+
+        assertFalse(limited.hasCandidates());
+
+        assertEquals(
+                6,
+                limited.selection().examined()
+        );
+
+        assertEquals(
+                6,
+                limited.selection().rejected()
+        );
+
+        assertTrue(limited.searchMayBeIncomplete());
+
+        // A larger bounded search window can
+        // reach the previously undiscovered worker.
+        var expanded = matching.match(
+                candidate(JobType.SIMULATION),
+                3
+        );
+
+        assertEquals(
+                List.of(healthy.workerId()),
+                workerIds(expanded)
+        );
+
+        assertEquals(
+                7,
+                expanded.selection().examined()
+        );
+
+        assertEquals(
+                6,
+                expanded.selection().rejected()
+        );
+
+        assertFalse(expanded.searchMayBeIncomplete());
+    }
+
 }

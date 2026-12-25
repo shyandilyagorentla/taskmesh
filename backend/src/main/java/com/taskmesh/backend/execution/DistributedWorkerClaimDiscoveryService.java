@@ -3,6 +3,8 @@ package com.taskmesh.backend.execution;
 import org.springframework.boot.autoconfigure.condition
         .ConditionalOnProperty;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -32,11 +34,26 @@ public class DistributedWorkerClaimDiscoveryService {
 
     private final JdbcTemplate jdbc;
 
+    private final boolean agingEnabled;
+
     public DistributedWorkerClaimDiscoveryService(
             JdbcTemplate jdbc
     ) {
 
+        this(jdbc, false);
+    }
+
+    @Autowired
+    public DistributedWorkerClaimDiscoveryService(
+            JdbcTemplate jdbc,
+
+            @Value("${taskmesh.execution.priority-aging.enabled:true}")
+            boolean agingEnabled
+    ) {
+
         this.jdbc = Objects.requireNonNull(jdbc);
+
+        this.agingEnabled = agingEnabled;
     }
 
     @Transactional(
@@ -50,6 +67,31 @@ public class DistributedWorkerClaimDiscoveryService {
 
         Objects.requireNonNull(workerId);
         Objects.requireNonNull(workerInstanceId);
+
+        String agingJoin = agingEnabled
+
+                ? """
+                  CROSS JOIN (
+                      SELECT statement_timestamp()
+                          AS reference_time
+                  ) aging
+                  """
+
+                : "";
+
+        String weightSql = agingEnabled
+
+                ? ExecutionPriorityAgingPolicy
+                        .EFFECTIVE_WEIGHT_SQL
+
+                : "e.priority_weight";
+
+        String timeSql = agingEnabled
+
+                ? ExecutionPriorityAgingPolicy
+                        .ELIGIBLE_SINCE_SQL
+
+                : "e.available_at";
 
         return List.copyOf(
                 jdbc.query(
@@ -72,6 +114,8 @@ public class DistributedWorkerClaimDiscoveryService {
 
                         JOIN jobs j
                             ON j.id = e.job_id
+
+                        %s
 
                         WHERE s.worker_id = ?
                           AND s.worker_instance_id = ?
@@ -135,11 +179,16 @@ public class DistributedWorkerClaimDiscoveryService {
                           )
 
                         ORDER BY
-                            i.expires_at ASC,
-                            s.event_id ASC
+                            %s DESC,
+                            %s ASC,
+                            e.id ASC
 
                         LIMIT ?
-                        """,
+                        """.formatted(
+                                agingJoin,
+                                weightSql,
+                                timeSql
+                        ),
 
                         (rs, rowNumber) ->
                                 rs.getObject(

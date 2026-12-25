@@ -261,3 +261,36 @@ Phase 11 introduces:
 See [Phase 11 documentation](docs/phase-11.md)
 for implementation details and verification scope.
 
+
+## Phase 12 — Priority and Resource Scheduling
+
+Implemented:
+
+- Deterministic priority-aware execution dispatch.
+- Bounded keyset pagination.
+- Worker capability matching.
+- Redis-backed worker availability.
+- Capacity-aware load balancing.
+- Outstanding assignment accounting.
+- Transactional worker capacity protection.
+- Dynamic priority aging and FIFO tie-breaking.
+- Stable aging reference timestamps across pages.
+- Transactional queue admission and backpressure.
+- Local and distributed retry admission protection.
+
+Verification:
+
+| Metric | Result |
+|--------|--------|
+| Automated tests passed | 2,225 |
+| New Phase 12 tests | 49 |
+| Live workload experiments | 3 |
+| Successful live executions | 36/36 |
+| Peak live concurrency | 4 |
+| Peak live queue depth | 8 |
+| Detected capacity violations | 0 |
+| Database migrations | 22 |
+
+See [Phase 12 documentation](docs/phase-12.md)
+for implementation details, configuration,
+verification results and limitations.

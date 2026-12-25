@@ -36,17 +36,22 @@ public class ExecutionLifecycleService {
 
     private final LifecycleEventService lifecycleEvents;
 
+    private final ExecutionQueueAdmissionPolicy admission;
+
     public ExecutionLifecycleService(
             LifecycleEventService lifecycleEvents,
             EntityManager entityManager,
             JobExecutionRepository executionRepository,
-            AuditLogRepository auditRepository
+            AuditLogRepository auditRepository,
+            ExecutionQueueAdmissionPolicy admission
     ) {
 
         this.entityManager = entityManager;
         this.executionRepository = executionRepository;
         this.auditRepository = auditRepository;
         this.lifecycleEvents = lifecycleEvents;
+
+        this.admission = java.util.Objects.requireNonNull(admission);
     }
 
     public record ClaimedExecution(
@@ -85,6 +90,14 @@ public class ExecutionLifecycleService {
                     != ExecutionStatus.SCHEDULED
                 || execution.getAvailableAt().isAfter(now)
                 || !hasAttemptCapacity(execution)) {
+
+            return false;
+        }
+
+        // Preserve the scheduled execution when
+        // durable queue admission is unavailable.
+
+        if (!admission.tryAdmit()) {
 
             return false;
         }
@@ -340,6 +353,14 @@ public class ExecutionLifecycleService {
                         execution.getAvailableAt(),
                         now
                 )) {
+
+            return false;
+        }
+
+        // A full queue must not consume an attempt
+        // or alter the persisted retry timestamp.
+
+        if (!admission.tryAdmit()) {
 
             return false;
         }

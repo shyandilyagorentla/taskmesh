@@ -3,7 +3,6 @@ package com.taskmesh.backend.worker.presence;
 import com.taskmesh.backend.repository.WorkerRepository;
 
 import com.taskmesh.common.domain.JobType;
-import com.taskmesh.common.domain.WorkerStatus;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.PageRequest;
@@ -11,6 +10,10 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -26,11 +29,7 @@ import static com.taskmesh.backend.worker.presence
 )
 public class WorkerCandidateSelectionService {
 
-    private static final List<WorkerStatus> ELIGIBLE_STATUSES =
-            List.of(
-                    WorkerStatus.ONLINE,
-                    WorkerStatus.BUSY
-            );
+    public static final int MAX_SEARCH_PAGES = 3;
 
     private static final Comparator<Candidate> RANKING =
             Comparator.comparingInt(
@@ -117,52 +116,179 @@ public class WorkerCandidateSelectionService {
             );
         }
 
-        var registeredWorkers =
-                workers.findWorkersWithAvailableCapacity(
-                        ELIGIBLE_STATUSES,
-                        PageRequest.of(0, searchLimit)
-                );
-
         List<Candidate> candidates =
                 new ArrayList<>();
 
+        Set<String> examinedWorkers =
+                new HashSet<>();
+
+        int examined = 0;
         int lookupFailures = 0;
 
-        for (var worker : registeredWorkers) {
+        boolean windowMayBeTruncated = false;
+        boolean unstableWindow = false;
 
-            var decision =
-                    availability.evaluateRegisteredWorker(
-                            worker,
-                            jobType
+        /*
+         * Continue searching when compatible workers
+         * fail live availability validation.
+         *
+         * Bound database pages and Redis evaluations.
+         * Discovery remains advisory because worker
+         * state can change between database queries.
+         */
+        for (int page = 0;
+                page < MAX_SEARCH_PAGES;
+                page++) {
+
+            var registeredWorkers =
+                    workers.findEligibleWorkersForJobType(
+                            jobType.name(),
+                            PageRequest.of(page, searchLimit)
                     );
 
-            if (decision.reason()
-                    == PRESENCE_LOOKUP_FAILED) {
+            if (registeredWorkers.isEmpty()) {
 
-                lookupFailures++;
+                windowMayBeTruncated = false;
+
+                break;
             }
 
-            if (!decision.available()) {
+            var instanceIds = registeredWorkers.stream()
+                    .map(worker -> worker.getInstanceId())
+                    .distinct()
+                    .toList();
 
-                continue;
+            Map<UUID, Long> outstanding =
+                    new HashMap<>();
+
+            for (var count :
+                    workers.countOpenAssignmentsForWorkers(
+                            instanceIds
+                    )) {
+
+                outstanding.put(
+                        UUID.fromString(
+                                count.getWorkerInstanceId()
+                        ),
+
+                        count.getOutstandingCount()
+                );
             }
 
-            candidates.add(
-                    new Candidate(
-                            worker.getWorkerId(),
-                            worker.getInstanceId(),
-                            decision.availableSlots()
-                    )
-            );
+            boolean fullPage =
+                    registeredWorkers.size() == searchLimit;
+
+            windowMayBeTruncated = fullPage;
+
+            for (var worker : registeredWorkers) {
+
+                /*
+                 * Mutable worker utilization can move
+                 * a worker between database pages.
+                 * Never evaluate the same logical
+                 * worker twice in one selection.
+                 */
+                if (!examinedWorkers.add(
+                        worker.getWorkerId()
+                )) {
+
+                    unstableWindow = true;
+                    continue;
+                }
+
+                examined++;
+
+                var decision =
+                        availability.evaluateRegisteredWorker(
+                                worker,
+                                jobType
+                        );
+
+                if (decision.reason()
+                        == PRESENCE_LOOKUP_FAILED) {
+
+                    lookupFailures++;
+                }
+
+                if (!decision.available()) {
+
+                    continue;
+                }
+
+                int dispatchSlots =
+                        effectiveDispatchSlots(
+
+                                decision.availableSlots(),
+
+                                outstanding.getOrDefault(
+                                        worker.getInstanceId(),
+                                        0L
+                                )
+                        );
+
+                if (dispatchSlots == 0) {
+
+                    continue;
+                }
+
+                candidates.add(
+                        new Candidate(
+                                worker.getWorkerId(),
+                                worker.getInstanceId(),
+                                dispatchSlots
+                        )
+                );
+
+                if (candidates.size() == searchLimit) {
+
+                    windowMayBeTruncated = true;
+                    break;
+                }
+            }
+
+            if (!fullPage
+                    || candidates.size() == searchLimit) {
+
+                break;
+            }
         }
 
         candidates.sort(RANKING);
 
         return new Selection(
                 candidates,
-                registeredWorkers.size(),
+                examined,
                 lookupFailures,
-                registeredWorkers.size() == searchLimit
+                windowMayBeTruncated || unstableWindow
         );
     }
+
+    /**
+     * Reduce currently available capacity by durable
+     * outstanding assignment commitments.
+     *
+     * Running executions are already reflected in
+     * the availability decision.
+     */
+    static int effectiveDispatchSlots(
+            int availableSlots,
+            long outstandingAssignments
+    ) {
+
+        if (availableSlots < 0
+                || outstandingAssignments < 0) {
+
+            throw new IllegalArgumentException(
+                    "Capacity values cannot be negative"
+            );
+        }
+
+        return (int) Math.max(
+                0L,
+
+                (long) availableSlots
+                        - outstandingAssignments
+        );
+    }
+
 }

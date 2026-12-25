@@ -12775,4 +12775,1553 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    @Test
+    void shouldDiscoverWorkerClaimsInPriorityOrder() {
+
+        Fixture low = createFixture();
+
+        Fixture critical =
+                createAdditionalWorkerExecution(low, 1L);
+
+        Fixture high =
+                createAdditionalWorkerExecution(low, 2L);
+
+        Fixture normal =
+                createAdditionalWorkerExecution(low, 3L);
+
+        configureClaimPriority(low, JobPriority.LOW, 300);
+
+        configureClaimPriority(
+                critical, JobPriority.CRITICAL, 30
+        );
+
+        configureClaimPriority(high, JobPriority.HIGH, 60);
+
+        configureClaimPriority(
+                normal, JobPriority.NORMAL, 120
+        );
+
+        configureClaimExpiry(low, 60);
+        configureClaimExpiry(normal, 120);
+        configureClaimExpiry(high, 180);
+        configureClaimExpiry(critical, 240);
+
+        assertEquals(
+
+                List.of(
+                        critical.request().assignmentEventId(),
+                        high.request().assignmentEventId(),
+                        normal.request().assignmentEventId(),
+                        low.request().assignmentEventId()
+                ),
+
+                workerClaimDiscovery.discover(
+                        low.request().workerId(),
+                        low.request().workerInstanceId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldDiscoverEqualPriorityClaimsByAvailability() {
+
+        Fixture newer = createFixture();
+
+        Fixture older =
+                createAdditionalWorkerExecution(newer, 1L);
+
+        configureClaimPriority(
+                newer, JobPriority.HIGH, 30
+        );
+
+        configureClaimPriority(
+                older, JobPriority.HIGH, 180
+        );
+
+        configureClaimExpiry(newer, 60);
+        configureClaimExpiry(older, 120);
+
+        assertEquals(
+
+                List.of(
+                        older.request().assignmentEventId(),
+                        newer.request().assignmentEventId()
+                ),
+
+                workerClaimDiscovery.discover(
+                        newer.request().workerId(),
+                        newer.request().workerInstanceId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldBreakEqualPriorityAndAvailabilityTiesById() {
+
+        Fixture first = createFixture();
+
+        Fixture second =
+                createAdditionalWorkerExecution(first, 1L);
+
+        configureClaimPriority(
+                first, JobPriority.HIGH, 60
+        );
+
+        configureClaimPriority(
+                second, JobPriority.HIGH, 60
+        );
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET available_at = (
+                            SELECT available_at
+                            FROM job_executions
+                            WHERE id = ?
+                        )
+
+                        WHERE id = ?
+                        """,
+
+                        first.executionRowId(),
+
+                        second.executionRowId()
+                )
+        );
+
+        configureClaimExpiry(first, 120);
+        configureClaimExpiry(second, 60);
+
+        assertTrue(
+                first.executionRowId()
+                        < second.executionRowId()
+        );
+
+        assertEquals(
+
+                List.of(
+                        first.request().assignmentEventId(),
+                        second.request().assignmentEventId()
+                ),
+
+                workerClaimDiscovery.discover(
+                        first.request().workerId(),
+                        first.request().workerInstanceId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldExcludeExpiredCriticalAssignmentBeforeLowPriority() {
+
+        Fixture low = createFixture();
+
+        Fixture critical =
+                createAdditionalWorkerExecution(low, 1L);
+
+        configureClaimPriority(
+                low, JobPriority.LOW, 60
+        );
+
+        configureClaimPriority(
+                critical, JobPriority.CRITICAL, 30
+        );
+
+        configureClaimExpiry(low, 120);
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET created_at =
+                                clock_timestamp()
+                                - interval '120 seconds',
+
+                            expires_at =
+                                clock_timestamp()
+                                - interval '60 seconds'
+
+                        WHERE event_id = ?
+                          AND status = 'OPEN'
+                        """,
+
+                        critical.request().assignmentEventId()
+                )
+        );
+
+        assertEquals(
+
+                List.of(low.request().assignmentEventId()),
+
+                workerClaimDiscovery.discover(
+                        low.request().workerId(),
+                        low.request().workerInstanceId()
+                )
+        );
+    }
+
+
+    private void configureClaimPriority(
+
+            Fixture fixture,
+
+            JobPriority priority,
+
+            int waitingSeconds
+
+    ) {
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET priority = ?,
+
+                            scheduled_at =
+                                statement_timestamp()
+                                - interval '600 seconds',
+
+                            available_at =
+                                statement_timestamp()
+                                - (? * interval '1 second'),
+
+                            queued_at =
+                                statement_timestamp()
+                                - interval '5 seconds'
+
+                        WHERE id = ?
+                          AND status = 'QUEUED'
+                        """,
+
+                        priority.name(),
+
+                        waitingSeconds,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+
+    private void configureClaimExpiry(
+
+            Fixture fixture,
+
+            int remainingSeconds
+
+    ) {
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET expires_at =
+                                clock_timestamp()
+                                + (? * interval '1 second')
+
+                        WHERE event_id = ?
+                          AND status = 'OPEN'
+                        """,
+
+                        remainingSeconds,
+
+                        fixture.request().assignmentEventId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldPreventDispatchToUnsupportedWorker() {
+
+        Fixture fixture = freshDispatchFixture();
+
+        publish(fixture, true);
+
+        changeWorkerCapabilities(
+                fixture,
+                "[\"CHECKSUM\"]"
+        );
+
+        var before = capabilitySafetySnapshot(fixture);
+
+        assertTrue(
+                dispatcher.dispatch(
+                        dispatchRequestFor(fixture)
+                ).isEmpty()
+        );
+
+        assertEquals(
+                before,
+                capabilitySafetySnapshot(fixture)
+        );
+
+        assertEquals(
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM execution_assignment_intents
+                        WHERE execution_row_id = ?
+                        """,
+
+                        Long.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        assertEquals(0L, countLeases(fixture));
+    }
+
+
+    @Test
+    void shouldPreventClaimAfterWorkerCapabilityRemoval() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var request = fixture.request();
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).contains(
+                        request.assignmentEventId()
+                )
+        );
+
+        changeWorkerCapabilities(
+                fixture,
+                "[\"CHECKSUM\"]"
+        );
+
+        var before = capabilitySafetySnapshot(fixture);
+
+        assertFalse(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).contains(
+                        request.assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                claims.claim(request).isEmpty()
+        );
+
+        assertEquals(
+                before,
+                capabilitySafetySnapshot(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        assertEquals(0L, countLeases(fixture));
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        request.assignmentEventId()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldAllowClaimAfterCompatibleCapabilityRestoration() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var request = fixture.request();
+
+        changeWorkerCapabilities(
+                fixture,
+                "[\"CHECKSUM\"]"
+        );
+
+        assertTrue(
+                claims.claim(request).isEmpty()
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        changeWorkerCapabilities(
+                fixture,
+                "[\"CHECKSUM\", \"SIMULATION\"]"
+        );
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).contains(
+                        request.assignmentEventId()
+                )
+        );
+
+        assertTrue(
+                claims.claim(request).isPresent()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(
+                "RUNNING",
+                executionStatus(fixture)
+        );
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        request.assignmentEventId()
+                )
+        );
+
+        // A repeated claim must not establish
+        // another attempt or reserve more capacity.
+
+        assertTrue(
+                claims.claim(request).isEmpty()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+    }
+
+
+    private void changeWorkerCapabilities(
+            Fixture fixture,
+            String supportedTypes
+    ) {
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE workers
+
+                        SET supported_job_types =
+                                CAST(? AS jsonb),
+
+                            version = version + 1,
+
+                            updated_at = GREATEST(
+                                updated_at,
+                                clock_timestamp()
+                            )
+
+                        WHERE id = ?
+                        """,
+
+                        supportedTypes,
+
+                        fixture.workerRegistryId()
+                )
+        );
+    }
+
+
+    private java.util.Map<String, Object>
+    capabilitySafetySnapshot(Fixture fixture) {
+
+        var snapshot =
+                new java.util.LinkedHashMap<String, Object>();
+
+        snapshot.put(
+                "worker",
+
+                jdbc.queryForMap(
+                        "SELECT * FROM workers WHERE id = ?",
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        snapshot.put(
+                "execution",
+
+                jdbc.queryForMap(
+                        "SELECT * FROM job_executions WHERE id = ?",
+
+                        fixture.executionRowId()
+                )
+        );
+
+        snapshot.put(
+                "intents",
+
+                jdbc.queryForList(
+                        """
+                        SELECT *
+                        FROM execution_assignment_intents
+                        WHERE execution_row_id = ?
+                        ORDER BY event_id
+                        """,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        snapshot.put(
+                "receipts",
+
+                jdbc.queryForList(
+                        """
+                        SELECT *
+                        FROM worker_assignment_inbox
+                        WHERE execution_id = ?
+                        ORDER BY event_id
+                        """,
+
+                        fixture.executionId()
+                )
+        );
+
+        snapshot.put(
+                "attemptCount",
+                countAttempts(fixture)
+        );
+
+        snapshot.put(
+                "leaseCount",
+                countLeases(fixture)
+        );
+
+        snapshot.put(
+                "auditCount",
+                countAudits(fixture)
+        );
+
+        snapshot.put(
+                "outboxCount",
+                countOutboxEvents(fixture)
+        );
+
+        return snapshot;
+    }
+
+
+    @Autowired
+    private com.taskmesh.backend.worker.presence
+            .WorkerCandidateSelectionService
+            capacityAwareSelection;
+
+
+    @Test
+    void shouldReduceDispatchCapacityForOpenAssignments() {
+
+        Fixture first = createFixture();
+
+        publish(first, true);
+
+        var result = capacityAwareSelection.select(
+                JobType.SIMULATION,
+                100
+        );
+
+        var candidate = result.candidates()
+                .stream()
+                .filter(worker ->
+                        worker.workerId().equals(
+                                first.request().workerId()
+                        )
+                )
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(1, candidate.availableSlots());
+
+        assertEquals(0, activeJobs(first));
+
+        assertEquals(0L, countAttempts(first));
+
+        createAdditionalWorkerExecution(
+                first,
+                1L
+        );
+
+        var saturated = capacityAwareSelection.select(
+                JobType.SIMULATION,
+                100
+        );
+
+        assertFalse(
+                saturated.candidates()
+                        .stream()
+                        .anyMatch(worker ->
+                                worker.workerId().equals(
+                                        first.request().workerId()
+                                )
+                        )
+        );
+
+        assertEquals(0, activeJobs(first));
+    }
+
+
+    @Test
+    void shouldRetainExpiredOpenAssignmentCommitment() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+
+                        SET created_at =
+                            clock_timestamp()
+                            - interval '120 seconds',
+
+                            expires_at =
+                            clock_timestamp()
+                            - interval '60 seconds'
+
+                        WHERE event_id = ?
+                          AND status = 'OPEN'
+                        """,
+
+                        fixture.request()
+                                .assignmentEventId()
+                )
+        );
+
+        var result = capacityAwareSelection.select(
+                JobType.SIMULATION,
+                100
+        );
+
+        var candidate = result.candidates()
+                .stream()
+                .filter(worker ->
+                        worker.workerId().equals(
+                                fixture.request().workerId()
+                        )
+                )
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(1, candidate.availableSlots());
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+
+                        fixture.request()
+                                .assignmentEventId()
+                )
+        );
+
+        assertEquals(0, activeJobs(fixture));
+    }
+
+
+    @Test
+    void shouldNotDoubleCountClaimedAssignmentAndActiveJob() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        assertTrue(
+                claims.claim(fixture.request())
+                        .isPresent()
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                "CLAIMED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+
+                        fixture.request()
+                                .assignmentEventId()
+                )
+        );
+
+        var result = capacityAwareSelection.select(
+                JobType.SIMULATION,
+                100
+        );
+
+        var candidate = result.candidates()
+                .stream()
+                .filter(worker ->
+                        worker.workerId().equals(
+                                fixture.request().workerId()
+                        )
+                )
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(1, candidate.availableSlots());
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+    }
+
+
+    @Test
+    void shouldRestoreDispatchCapacityAfterIntentExpiration() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        assertEquals(
+                1,
+                observedDispatchSlots(fixture)
+        );
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+                event
+        );
+
+        // Expiration time alone must not release
+        // the durable OPEN assignment commitment.
+
+        assertEquals(
+                1,
+                observedDispatchSlots(fixture)
+        );
+
+        var candidate =
+                expirationCandidate(fixture);
+
+        assertTrue(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                "EXPIRED",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        event
+                )
+        );
+
+        assertEquals(
+                2,
+                observedDispatchSlots(fixture)
+        );
+
+        // Duplicate closure must not create capacity.
+
+        assertFalse(
+                expiration.expire(candidate)
+        );
+
+        assertEquals(
+                2,
+                observedDispatchSlots(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        assertEquals(0L, countLeases(fixture));
+    }
+
+
+    @Test
+    void shouldRestoreDispatchCapacityAfterIntentObsolescence() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        assertEquals(
+                1,
+                observedDispatchSlots(fixture)
+        );
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE jobs
+
+                        SET status = 'PAUSED',
+                            version = version + 1
+
+                        WHERE id = ?
+                        """,
+
+                        fixture.jobId()
+                )
+        );
+
+        // Until durable closure, the assignment
+        // still occupies dispatch capacity.
+
+        assertEquals(
+                1,
+                observedDispatchSlots(fixture)
+        );
+
+        assertObsoleteClosure(
+                fixture,
+
+                DistributedAssignmentIntentObsolescenceService
+                        .Reason.JOB_NOT_ACTIVE
+        );
+
+        assertEquals(
+                2,
+                observedDispatchSlots(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(0L, countAttempts(fixture));
+
+        assertEquals(0L, countLeases(fixture));
+    }
+
+
+    @Test
+    void shouldRespectOutstandingCapacityAcrossPlanningBatches() {
+
+        Fixture existing = createFixture();
+
+        publish(existing, true);
+
+        Fixture first =
+                createUnassignedCapacityFixture(
+                        existing,
+                        1L
+                );
+
+        Fixture second =
+                createUnassignedCapacityFixture(
+                        existing,
+                        2L
+                );
+
+        assertEquals(
+                1,
+                observedDispatchSlots(existing)
+        );
+
+        // One OPEN commitment already exists,
+        // leaving only one additional dispatch slot.
+
+        var initialPlan = planner.plan(
+                100,
+                100,
+                null
+        );
+
+        assertEquals(2, initialPlan.discovered());
+
+        assertEquals(1, initialPlan.planned());
+
+        assertEquals(1, initialPlan.deferred());
+
+        var selected = initialPlan.decisions()
+                .stream()
+                .filter(decision -> decision.planned())
+                .findFirst()
+                .orElseThrow();
+
+        var dispatchRequest =
+                DistributedDispatchEligibilityService
+                        .DispatchRequest.from(selected);
+
+        var dispatched = dispatcher.dispatch(
+                dispatchRequest
+        ).orElseThrow();
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        dispatched.event().eventId()
+                )
+        );
+
+        assertEquals(
+                0,
+                observedDispatchSlots(existing)
+        );
+
+        // A new planning batch must observe
+        // both durable outstanding assignments.
+
+        var nextPlan = planner.plan(
+                100,
+                100,
+                null
+        );
+
+        assertEquals(1, nextPlan.discovered());
+
+        assertEquals(0, nextPlan.planned());
+
+        assertEquals(1, nextPlan.deferred());
+
+        assertEquals(
+                2L,
+                outstandingCapacityIntents(existing)
+        );
+
+        assertEquals(0, activeJobs(existing));
+
+        // Close the original commitment and
+        // verify that planning resumes.
+
+        AssignmentIntentTestFixtures.expire(
+                jdbc,
+
+                existing.request()
+                        .assignmentEventId()
+        );
+
+        assertTrue(
+                expiration.expire(
+                        expirationCandidate(existing)
+                )
+        );
+
+        assertEquals(
+                1,
+                outstandingCapacityIntents(existing)
+        );
+
+        assertEquals(
+                1,
+                observedDispatchSlots(existing)
+        );
+
+        var recoveredPlan = planner.plan(
+                100,
+                100,
+                null
+        );
+
+        assertEquals(2, recoveredPlan.discovered());
+
+        assertEquals(1, recoveredPlan.planned());
+
+        assertEquals(1, recoveredPlan.deferred());
+
+        assertEquals(0, activeJobs(existing));
+
+        assertEquals(0L, countAttempts(first));
+
+        assertEquals(0L, countAttempts(second));
+    }
+
+
+    private int observedDispatchSlots(
+            Fixture fixture
+    ) {
+
+        return capacityAwareSelection.select(
+                        JobType.SIMULATION,
+                        100
+                )
+                .candidates()
+                .stream()
+                .filter(worker ->
+                        worker.workerId().equals(
+                                fixture.request().workerId()
+                        )
+
+                        && worker.workerInstanceId().equals(
+                                fixture.request().workerInstanceId()
+                        )
+                )
+                .mapToInt(worker ->
+                        worker.availableSlots()
+                )
+                .findFirst()
+                .orElse(0);
+    }
+
+
+    private long outstandingCapacityIntents(
+            Fixture fixture
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+
+                FROM execution_assignment_intents
+
+                WHERE worker_registry_id = ?
+                  AND worker_instance_id = ?
+                  AND status = 'OPEN'
+                """,
+
+                Long.class,
+
+                fixture.workerRegistryId(),
+
+                fixture.request().workerInstanceId()
+        );
+    }
+
+
+    private Fixture createUnassignedCapacityFixture(
+            Fixture existing,
+            long kafkaOffset
+    ) {
+
+        Fixture fixture =
+                createAdditionalWorkerExecution(
+                        existing,
+                        kafkaOffset
+                );
+
+        UUID event =
+                fixture.request().assignmentEventId();
+
+        // Remove synthetic assignment authorization
+        // from this test fixture so that the real
+        // planner and dispatcher create its assignment.
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM execution_assignment_intents
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM outbox_events
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertEquals(
+                1,
+
+                jdbc.update(
+                        """
+                        DELETE FROM worker_assignment_inbox
+                        WHERE event_id = ?
+                        """,
+
+                        event
+                )
+        );
+
+        assertTrue(isDiscoverable(fixture));
+
+        return fixture;
+    }
+
+
+    @Test
+    void shouldDiscoverAgedWorkerAssignmentBeforeNewCritical() {
+
+        Fixture low = createFixture();
+
+        Fixture critical =
+                createAdditionalWorkerExecution(
+                        low,
+                        1L
+                );
+
+        publish(low, true);
+
+        OffsetDateTime reference =
+                jdbc.queryForObject(
+                        "SELECT clock_timestamp()",
+                        OffsetDateTime.class
+                );
+
+        assertNotNull(reference);
+
+        configureAgedAssignment(
+                low,
+                JobPriority.LOW,
+                reference.minusSeconds(240)
+        );
+
+        configureAgedAssignment(
+                critical,
+                JobPriority.CRITICAL,
+                reference.minusSeconds(5)
+        );
+
+        var agedDiscovery =
+                new DistributedWorkerClaimDiscoveryService(
+                        jdbc,
+                        true
+                );
+
+        var request = low.request();
+
+        var assignments = agedDiscovery.discover(
+                request.workerId(),
+                request.workerInstanceId()
+        );
+
+        assertEquals(
+                List.of(
+
+                        low.request()
+                                .assignmentEventId(),
+
+                        critical.request()
+                                .assignmentEventId()
+                ),
+
+                assignments
+        );
+
+        assertEquals(0, activeJobs(low));
+
+        assertEquals(0L, countAttempts(low));
+
+        assertEquals(0L, countAttempts(critical));
+
+        assertTrue(
+                claims.claim(low.request()).isPresent()
+        );
+
+        assertEquals(1, activeJobs(low));
+
+        assertEquals(
+                "RUNNING",
+                executionStatus(low)
+        );
+
+        assertEquals(
+                "QUEUED",
+                executionStatus(critical)
+        );
+    }
+
+
+    private void configureAgedAssignment(
+            Fixture fixture,
+            JobPriority priority,
+            OffsetDateTime eligibleSince
+    ) {
+
+        assertEquals(
+
+                1,
+
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET priority = ?,
+
+                            scheduled_at = ?,
+
+                            available_at = ?,
+
+                            queued_at = ?
+
+                        WHERE id = ?
+                        """,
+
+                        priority.name(),
+
+                        eligibleSince.minusSeconds(60),
+
+                        eligibleSince,
+
+                        eligibleSince,
+
+                        fixture.executionRowId()
+                )
+        );
+    }
+
+
+    @Autowired
+    private ExecutionQueueAdmissionPolicy
+            retryBackpressureAdmission;
+
+    @Autowired
+    private ExecutionLifecycleService
+            retryBackpressureLifecycle;
+
+
+    @Test
+    void shouldDeferDistributedRetryUntilQueueCapacityRecovers() {
+
+        assertEquals(
+                "taskmesh_test",
+
+                jdbc.queryForObject(
+                        "SELECT current_database()",
+                        String.class
+                )
+        );
+
+        int limit =
+                retryBackpressureAdmission.maximumQueued();
+
+        assertTrue(
+                limit >= 1 && limit <= 1000,
+
+                "Run this regression with a bounded "
+                        + "positive queue admission limit"
+        );
+
+        Fixture fixture = createClaimedFixture();
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var failed = findRetryCandidate(fixture);
+
+        assertTrue(
+                retryService.advance(failed)
+        );
+
+        assertRetryScheduled(
+                fixture,
+                failed
+        );
+
+        makeRetryDue(fixture);
+
+        var due = findRetryCandidate(fixture);
+
+        assertEquals(
+                "RETRY_SCHEDULED",
+                due.status()
+        );
+
+        assertEquals(
+                0L,
+                retryBackpressureQueuedCount()
+        );
+
+        // Populate the isolated test queue to
+        // the configured admission threshold.
+
+        assertEquals(
+
+                limit,
+
+                jdbc.update(
+                        """
+                        INSERT INTO job_executions (
+
+                            job_id,
+                            trigger_type,
+                            status,
+                            job_type,
+                            priority,
+                            timeout_seconds,
+                            max_retries,
+                            retry_delay_seconds,
+                            attempt_count,
+                            execution_engine,
+                            scheduled_at,
+                            available_at,
+                            queued_at
+                        )
+
+                        SELECT
+
+                            ?,
+                            'DEPENDENCY',
+                            'QUEUED',
+                            'SIMULATION',
+                            'NORMAL',
+                            300,
+                            3,
+                            10,
+                            0,
+                            'LOCAL',
+
+                            statement_timestamp()
+                                - interval '120 seconds',
+
+                            statement_timestamp()
+                                - interval '60 seconds',
+
+                            statement_timestamp()
+                                - interval '30 seconds'
+
+                        FROM generate_series(1, ?)
+                        """,
+
+                        fixture.jobId(),
+
+                        limit
+                )
+        );
+
+        assertEquals(
+                (long) limit,
+                retryBackpressureQueuedCount()
+        );
+
+        var before = jdbc.queryForMap(
+                """
+                SELECT *
+
+                FROM job_executions
+
+                WHERE id = ?
+                """,
+
+                fixture.executionRowId()
+        );
+
+        long queuedEventsBefore = countRetryEvent(
+                fixture,
+                "EXECUTION_QUEUED"
+        );
+
+        long workerVersionBefore =
+                workerVersion(fixture);
+
+        // Repeated admission attempts must not
+        // alter retry state or create new events.
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+
+            assertFalse(
+                    retryService.advance(due)
+            );
+
+            assertEquals(
+
+                    before,
+
+                    jdbc.queryForMap(
+                            """
+                            SELECT *
+
+                            FROM job_executions
+
+                            WHERE id = ?
+                            """,
+
+                            fixture.executionRowId()
+                    )
+            );
+
+            assertEquals(
+                    (long) limit,
+                    retryBackpressureQueuedCount()
+            );
+
+            assertEquals(
+
+                    queuedEventsBefore,
+
+                    countRetryEvent(
+                            fixture,
+                            "EXECUTION_QUEUED"
+                    )
+            );
+        }
+
+        assertEquals(
+                workerVersionBefore,
+                workerVersion(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        // Release one queue slot through the real
+        // local execution lifecycle claim path.
+
+        Long fillerId = jdbc.queryForObject(
+                """
+                SELECT MIN(id)
+
+                FROM job_executions
+
+                WHERE job_id = ?
+
+                  AND status = 'QUEUED'
+
+                  AND id <> ?
+                """,
+
+                Long.class,
+
+                fixture.jobId(),
+
+                fixture.executionRowId()
+        );
+
+        assertNotNull(fillerId);
+
+        OffsetDateTime reference = jdbc.queryForObject(
+                "SELECT clock_timestamp()",
+
+                OffsetDateTime.class
+        );
+
+        assertNotNull(reference);
+
+        assertTrue(
+
+                retryBackpressureLifecycle.claim(
+                        fixture.jobId(),
+
+                        fillerId,
+
+                        reference.toInstant()
+                ).isPresent()
+        );
+
+        assertEquals(
+                (long) limit - 1,
+                retryBackpressureQueuedCount()
+        );
+
+        // The original retry candidate must remain
+        // valid because admission denial did not
+        // modify its state or execution version.
+
+        assertTrue(
+                retryService.advance(due)
+        );
+
+        assertRetryRequeued(
+                fixture,
+                due
+        );
+
+        assertEquals(
+                (long) limit,
+                retryBackpressureQueuedCount()
+        );
+
+        assertEquals(
+
+                queuedEventsBefore + 1,
+
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_QUEUED"
+                )
+        );
+
+        assertFalse(
+                retryService.advance(due)
+        );
+
+        assertEquals(1L, countAttempts(fixture));
+
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertEquals(
+                workerVersionBefore,
+                workerVersion(fixture)
+        );
+    }
+
+
+    private long retryBackpressureQueuedCount() {
+
+        return jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+
+                FROM job_executions
+
+                WHERE status = 'QUEUED'
+                """,
+
+                Long.class
+        );
+    }
+
 }

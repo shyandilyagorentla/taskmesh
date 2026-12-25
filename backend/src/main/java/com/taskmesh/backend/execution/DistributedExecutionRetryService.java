@@ -352,11 +352,14 @@ public class DistributedExecutionRetryService {
 
     private final LifecycleEventService lifecycleEvents;
 
+    private final ExecutionQueueAdmissionPolicy admission;
+
     public DistributedExecutionRetryService(
             JdbcTemplate jdbc,
             EntityManager entityManager,
             AuditLogRepository audits,
-            LifecycleEventService lifecycleEvents
+            LifecycleEventService lifecycleEvents,
+            ExecutionQueueAdmissionPolicy admission
     ) {
 
         this.jdbc = Objects.requireNonNull(jdbc);
@@ -369,6 +372,9 @@ public class DistributedExecutionRetryService {
 
         this.lifecycleEvents =
                 Objects.requireNonNull(lifecycleEvents);
+
+        this.admission =
+                Objects.requireNonNull(admission);
     }
 
     @Transactional(
@@ -574,6 +580,14 @@ public class DistributedExecutionRetryService {
                         execution.getAttemptCount(),
                         execution.getMaxRetries()
                 )) {
+
+                return false;
+            }
+
+            // Retain RETRY_SCHEDULED and its existing
+            // timestamp while queue capacity is exhausted.
+
+            if (!admission.tryAdmit()) {
 
                 return false;
             }
