@@ -83,32 +83,79 @@ public class WorkerLifecycleService {
         }
     }
 
+    /**
+     * Called while holding the durable worker row lock.
+     *
+     * Historical ownership is retained permanently.
+     * Retirement is blocked only by unresolved work.
+     */
     private void verifyIdleWorker(LockedWorker worker) {
 
         if (worker.activeJobs() != 0) {
+
             throw new LifecycleConflictException();
         }
 
-        // Conservative Phase 8.1 restriction:
-        // Until lease-aware draining is implemented,
-        // only unused workers may be retired/replaced.
         Boolean safe = jdbcTemplate.queryForObject(
                 """
                 SELECT NOT EXISTS (
+
                     SELECT 1
+
                     FROM execution_attempts
+
                     WHERE worker_id = ?
+                      AND status = 'RUNNING'
+
                 )
+
                 AND NOT EXISTS (
+
                     SELECT 1
+
                     FROM execution_leases
+
+                    WHERE worker_id = ?
+                      AND status IN ('ACTIVE', 'REVOKED')
+
+                )
+
+                AND NOT EXISTS (
+
+                    SELECT 1
+
+                    FROM worker_result_inbox
+
+                    WHERE worker_registry_id = ?
+                      AND status = 'PENDING'
+
+                )
+
+                AND NOT EXISTS (
+
+                    SELECT 1
+
+                    FROM execution_assignment_intents
+
+                    WHERE worker_registry_id = ?
+                      AND status = 'OPEN'
+
                 )
                 """,
+
                 Boolean.class,
+
+                worker.id(),
+
+                worker.id(),
+
+                worker.id(),
+
                 worker.id()
         );
 
         if (!Boolean.TRUE.equals(safe)) {
+
             throw new LifecycleConflictException();
         }
     }
@@ -310,6 +357,30 @@ public class WorkerLifecycleService {
                 WHERE worker_id = ?
                   AND worker_instance_id = ?
                   AND status = 'PENDING'
+
+                  AND NOT EXISTS (
+
+                      SELECT 1
+
+                      FROM execution_attempts a
+
+                      WHERE a.assignment_event_id =
+                          worker_assignment_inbox.event_id
+
+                  )
+
+                  AND NOT EXISTS (
+
+                      SELECT 1
+
+                      FROM execution_assignment_intents i
+
+                      WHERE i.event_id =
+                          worker_assignment_inbox.event_id
+
+                        AND i.status = 'CLAIMED'
+
+                  )
                 """,
                 request.workerId(),
                 previousInstanceId

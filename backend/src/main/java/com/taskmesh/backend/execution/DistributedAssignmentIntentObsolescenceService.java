@@ -239,6 +239,114 @@ public class DistributedAssignmentIntentObsolescenceService {
         );
     }
 
+    @Transactional(
+            readOnly = true,
+            isolation = Isolation.READ_COMMITTED
+    )
+    public List<Candidate> discoverAfter(int limit, long afterExecutionRowId) {
+
+        if (afterExecutionRowId < 0) {
+            throw new IllegalArgumentException(
+                    "Recovery cursor must not be negative"
+            );
+        }
+
+        if (limit < 1 || limit > MAX_BATCH_SIZE) {
+
+            throw new IllegalArgumentException(
+                    "Obsolete assignment batch size must be between 1 and "
+                            + MAX_BATCH_SIZE
+            );
+        }
+
+        String sql = """
+                WITH candidates AS (
+
+                    SELECT
+                        i.event_id,
+                        i.execution_row_id,
+                        e.job_id,
+                        i.worker_registry_id,
+                        i.worker_instance_id,
+                        i.expires_at,
+                        i.version,
+
+                        %s AS reason
+
+                    FROM execution_assignment_intents i
+
+                    JOIN workers w
+                        ON w.id = i.worker_registry_id
+
+                    JOIN job_executions e
+                        ON e.id = i.execution_row_id
+
+                    JOIN jobs j
+                        ON j.id = e.job_id
+
+                    WHERE i.status = 'OPEN'
+                      AND i.closed_at IS NULL
+                      AND i.close_reason IS NULL
+
+                      AND i.expires_at >
+                          statement_timestamp()
+                )
+
+                SELECT *
+
+                FROM candidates
+
+                WHERE reason IS NOT NULL
+
+                AND execution_row_id > ?
+                        ORDER BY execution_row_id ASC
+                        LIMIT ?
+                """.formatted(REASON_SQL);
+
+        return List.copyOf(
+                jdbc.query(
+                        sql,
+
+                        (rs, rowNumber) -> new Candidate(
+                                rs.getObject(
+                                        "event_id",
+                                        UUID.class
+                                ),
+
+                                rs.getLong(
+                                        "execution_row_id"
+                                ),
+
+                                rs.getLong("job_id"),
+
+                                rs.getLong(
+                                        "worker_registry_id"
+                                ),
+
+                                rs.getObject(
+                                        "worker_instance_id",
+                                        UUID.class
+                                ),
+
+                                rs.getObject(
+                                        "expires_at",
+                                        OffsetDateTime.class
+                                ),
+
+                                rs.getLong("version"),
+
+                                Reason.valueOf(
+                                        rs.getString("reason")
+                                )
+                        ),
+
+                        afterExecutionRowId,
+
+                        limit
+                )
+        );
+    }
+
     /**
      * Closes an exact OPEN assignment only when
      * its current durable state remains obsolete.

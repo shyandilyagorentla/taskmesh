@@ -16,6 +16,7 @@ import java.time.Duration;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.concurrent.TimeUnit;
 
 @Order(3)
@@ -154,6 +155,29 @@ public final class WorkerExecutionRuntime
         }
 
         return coordinator.execute(grant);
+    }
+
+    public Optional<WorkerExecutionResult> claimAndExecute(
+            Supplier<Optional<WorkerExecutionGrant>> claim
+    ) {
+
+        Objects.requireNonNull(claim);
+
+        if (!isAccepting()) {
+
+            return Optional.empty();
+        }
+
+        return coordinator.claimAndExecute(
+                () -> isAccepting()
+                        ? claim.get()
+                        : Optional.empty()
+        );
+    }
+
+    public void awaitClaimAdmission() {
+
+        coordinator.awaitClaimAdmission();
     }
 
     public boolean isAccepting() {

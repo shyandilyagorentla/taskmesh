@@ -429,3 +429,7 @@ Cloud deployment remains outside the current scope.
 
 - [Transactional assignment dispatch](transactional-assignment-dispatch.md)
 - [Distributed assignment planning](distributed-assignment-planning.md)
+
+## Automatic distributed runtime integration
+
+See [Distributed Runtime Orchestration](distributed-runtime-orchestration.md) for the Phase 10.7 architecture, configuration, recovery mechanisms and verification results.

@@ -20,10 +20,14 @@ import java.util.Optional;
 import java.util.UUID;
 
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 public final class WorkerExecutionCoordinator {
 
     private static final int MAX_RESULT_BYTES = 1048576;
+
+    private final Object claimAdmissionLock =
+            new Object();
 
     private final WorkerExecutionEngine engine;
 
@@ -81,66 +85,171 @@ public final class WorkerExecutionCoordinator {
 
         Objects.requireNonNull(grant);
 
-        var resultSlot = pending.tryReserve(grant);
+        return admitAndExecute(
+                () -> Optional.of(grant),
+                false
+        );
+    }
 
-        if (resultSlot.isEmpty()) {
+    /**
+     * Serializes backend claims with local admission.
+     *
+     * Handler execution takes place outside the
+     * admission lock.
+     */
+    public Optional<WorkerExecutionResult> claimAndExecute(
+            Supplier<Optional<WorkerExecutionGrant>> claim
+    ) {
 
-            return Optional.empty();
-        }
+        Objects.requireNonNull(claim);
 
-        try (var reservation = resultSlot.orElseThrow()) {
+        return admitAndExecute(claim, true);
+    }
 
-            var handlerSlot = engine.tryReserve();
+    private Optional<WorkerExecutionResult> admitAndExecute(
+            Supplier<Optional<WorkerExecutionGrant>> source,
+            boolean claiming
+    ) {
 
-            if (handlerSlot.isEmpty()) {
+        WorkerExecutionGrant grant;
+
+        WorkerPendingResults.Reservation resultReservation;
+
+        WorkerExecutionEngine.Reservation handlerReservation;
+
+        synchronized (claimAdmissionLock) {
+
+            if (claiming) {
+
+                if (engine.availableSlots() <= 0
+                        || pending.snapshot().available() <= 0) {
+
+                    return Optional.empty();
+                }
+            }
+
+            var offered =
+                    Objects.requireNonNull(source.get());
+
+            if (offered.isEmpty()) {
 
                 return Optional.empty();
             }
 
-            try (var execution = handlerSlot.orElseThrow()) {
+            grant = offered.orElseThrow();
 
-                UUID reportId = UUID.randomUUID();
+            var resultSlot = pending.tryReserve(grant);
 
-                // Validate that the grant can be represented
-                // on the reporting wire before invoking work.
-                codec.encode(
-                        WorkerExecutionResult.fromGrant(
-                                reportId,
-                                grant,
-                                grant.startedAt(),
-                                rejectedPayload()
-                        )
-                );
+            if (resultSlot.isEmpty()) {
 
-                HandlerExecutionOutcome outcome =
-                        engine.execute(
-                                grant,
-                                execution
-                        );
+                return admissionRejected(claiming);
+            }
 
-                Instant finishedAt = clock.instant();
+            resultReservation = resultSlot.orElseThrow();
 
-                // Protect against backward wall-clock movement.
-                if (finishedAt.isBefore(grant.startedAt())) {
+            boolean admitted = false;
 
-                    finishedAt = grant.startedAt();
+            try {
+
+                var handlerSlot = engine.tryReserve();
+
+                if (handlerSlot.isEmpty()) {
+
+                    return admissionRejected(claiming);
                 }
 
-                WorkerExecutionResult result =
-                        createReport(
-                                reportId,
-                                grant,
-                                finishedAt,
-                                outcome
-                        );
+                handlerReservation =
+                        handlerSlot.orElseThrow();
 
-                reservation.complete(
-                        result,
-                        execution.released()
-                );
+                admitted = true;
 
-                return Optional.of(result);
+            } finally {
+
+                if (!admitted) {
+
+                    resultReservation.close();
+                }
             }
+        }
+
+        /*
+         * The admission lock has now been released.
+         * Other polling lanes may claim available work
+         * while this handler executes.
+         */
+        try (
+                var reservation = resultReservation;
+                var execution = handlerReservation
+        ) {
+
+            UUID reportId = UUID.randomUUID();
+
+            codec.encode(
+                    WorkerExecutionResult.fromGrant(
+                            reportId,
+                            grant,
+                            grant.startedAt(),
+                            rejectedPayload()
+                    )
+            );
+
+            HandlerExecutionOutcome outcome =
+                    engine.execute(
+                            grant,
+                            execution
+                    );
+
+            Instant finishedAt = clock.instant();
+
+            if (finishedAt.isBefore(grant.startedAt())) {
+
+                finishedAt = grant.startedAt();
+            }
+
+            WorkerExecutionResult result =
+                    createReport(
+                            reportId,
+                            grant,
+                            finishedAt,
+                            outcome
+                    );
+
+            reservation.complete(
+                    result,
+                    execution.released()
+            );
+
+            return Optional.of(result);
+        }
+    }
+
+    private static Optional<WorkerExecutionResult>
+    admissionRejected(boolean claiming) {
+
+        if (claiming) {
+
+            /*
+             * The backend may already own this execution.
+             * Do not request another grant in this cycle.
+             * Durable lease recovery remains authoritative.
+             */
+            throw new IllegalStateException(
+                    "Committed execution grant could not be admitted"
+            );
+        }
+
+        return Optional.empty();
+    }
+
+    /**
+     * Waits for the currently admitted HTTP claim,
+     * if any, to finish its local admission decision.
+     */
+    public void awaitClaimAdmission() {
+
+        synchronized (claimAdmissionLock) {
+
+            // Acquiring the lock is the admission barrier.
         }
     }
 

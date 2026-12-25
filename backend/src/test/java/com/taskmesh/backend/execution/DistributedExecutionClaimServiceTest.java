@@ -1,5 +1,19 @@
 package com.taskmesh.backend.execution;
 
+import tools.jackson.databind.json.JsonMapper;
+
+import jakarta.persistence.EntityManager;
+
+import com.taskmesh.common.execution.JobHandlerResult;
+
+import com.taskmesh.common.execution.HandlerExecutionOutcome;
+
+import com.taskmesh.common.execution.WorkerExecutionResult;
+
+import com.taskmesh.backend.worker.WorkerRegistrationRequest;
+
+import com.taskmesh.backend.worker.WorkerLifecycleService;
+
 import com.taskmesh.backend.entity.AppUser;
 import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.repository.AppUserRepository;
@@ -11932,4 +11946,512 @@ class DistributedExecutionClaimServiceTest {
                 fixture.executionRowId()
         );
     }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private DistributedAssignmentIntentExpirationService
+            runtimeCursorExpiration;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private DistributedAssignmentIntentObsolescenceService
+            runtimeCursorObsolescence;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private DistributedExecutionLeaseRecoveryDiscoveryService
+            runtimeCursorLeaseDiscovery;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private DistributedExecutionRetryService
+            runtimeCursorRetry;
+
+    @org.junit.jupiter.api.Test
+    void shouldExecuteAllRuntimeRecoveryCursorQueries() {
+
+        long after = Long.MAX_VALUE;
+
+        org.junit.jupiter.api.Assertions.assertTrue(
+                runtimeCursorExpiration
+                        .discoverAfter(1, after).isEmpty()
+        );
+
+        org.junit.jupiter.api.Assertions.assertTrue(
+                runtimeCursorObsolescence
+                        .discoverAfter(1, after).isEmpty()
+        );
+
+        org.junit.jupiter.api.Assertions.assertTrue(
+                runtimeCursorLeaseDiscovery
+                        .discoverAfter(1, after).isEmpty()
+        );
+
+        org.junit.jupiter.api.Assertions.assertTrue(
+                runtimeCursorRetry
+                        .discoverAfter(1, after).isEmpty()
+        );
+    }
+
+
+    @Autowired
+    private DistributedWorkerClaimDiscoveryService
+            workerClaimDiscovery;
+
+    @Test
+    void shouldDiscoverOnlyCurrentUnclaimedAssignment() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var request = fixture.request();
+
+        assertEquals(
+                List.of(request.assignmentEventId()),
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                )
+        );
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        UUID.randomUUID()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        "unregistered-worker",
+                        request.workerInstanceId()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(request).isPresent()
+        );
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).isEmpty()
+        );
+    }
+
+    @Test
+    void shouldExcludeExpiredAssignmentFromWorkerDiscovery() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var request = fixture.request();
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).contains(
+                        request.assignmentEventId()
+                )
+        );
+
+        int updated = jdbc.update(
+                """
+                UPDATE execution_assignment_intents
+
+                SET created_at =
+                        clock_timestamp() - interval '120 seconds',
+
+                    expires_at =
+                        clock_timestamp() - interval '60 seconds'
+
+                WHERE event_id = ?
+                  AND status = 'OPEN'
+                """,
+
+                request.assignmentEventId()
+        );
+
+        assertEquals(1, updated);
+
+        assertTrue(
+                workerClaimDiscovery.discover(
+                        request.workerId(),
+                        request.workerInstanceId()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(request).isEmpty()
+        );
+    }
+
+
+    @Autowired
+    private WorkerLifecycleService retirementLifecycle;
+
+    @Autowired
+    private WorkerResultReceiptService retirementReceipts;
+
+    @Autowired
+    private DistributedWorkerResultDiscoveryService
+            retirementResultDiscovery;
+
+    @Autowired
+    private DistributedWorkerResultApplicationService
+            retirementResultApplication;
+
+    @Autowired
+    private EntityManager retirementEntityManager;
+
+    @Test
+    void shouldBlockRetirementWithOpenAssignment() {
+
+        Fixture fixture = createFixture();
+
+        var request = fixture.request();
+
+        assertThrows(
+
+                WorkerLifecycleService
+                        .LifecycleConflictException.class,
+
+                () -> retirementLifecycle.offline(
+
+                        request.workerId(),
+
+                        request.workerInstanceId()
+                )
+        );
+    }
+
+    @Test
+    void shouldBlockRetirementWithRunningOwnership() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        assertTrue(
+                claims.claim(fixture.request()).isPresent()
+        );
+
+        var request = fixture.request();
+
+        assertThrows(
+
+                WorkerLifecycleService
+                        .LifecycleConflictException.class,
+
+                () -> retirementLifecycle.offline(
+
+                        request.workerId(),
+
+                        request.workerInstanceId()
+                )
+        );
+    }
+
+    @Test
+    void shouldBlockRetirementForIncorrectIncarnation() {
+
+        Fixture fixture = createFixture();
+
+        assertThrows(
+
+                WorkerLifecycleService
+                        .LifecycleConflictException.class,
+
+                () -> retirementLifecycle.offline(
+
+                        fixture.request().workerId(),
+
+                        UUID.randomUUID()
+                )
+        );
+    }
+
+    @Test
+    void shouldRetireWorkerAfterAppliedResult() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var request = fixture.request();
+
+        assertTrue(
+                claims.claim(request).isPresent()
+        );
+
+        var grant = grants.findGrant(request)
+                .orElseThrow();
+
+        UUID reportId = UUID.randomUUID();
+
+        var report = WorkerExecutionResult.fromGrant(
+
+                reportId,
+
+                grant,
+
+                grant.startedAt(),
+
+                HandlerExecutionOutcome.success(
+
+                        JobHandlerResult.success(
+
+                                Map.of(
+                                        "processed", true
+                                )
+                        )
+                )
+        );
+
+        retirementReceipts.receive(
+
+                request.workerId(),
+
+                report
+        );
+
+        var candidate = retirementResultDiscovery
+
+                .discover(100, null)
+
+                .candidates()
+
+                .stream()
+
+                .filter(
+                        item -> item.reportId()
+                                .equals(reportId)
+                )
+
+                .findFirst()
+
+                .orElseThrow();
+
+        assertTrue(
+                retirementResultApplication.apply(candidate)
+        );
+
+        retirementEntityManager.flush();
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+
+                "SUCCEEDED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM job_executions
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        retirementLifecycle.offline(
+
+                request.workerId(),
+
+                request.workerInstanceId()
+        );
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+
+                "OFFLINE",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM workers
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        UUID replacementInstance = UUID.randomUUID();
+
+        var registration = JsonMapper.builder()
+
+                .build()
+
+                .readValue(
+
+                        """
+                        {
+                            "workerId": "%s",
+                            "instanceId": "%s",
+                            "workerName": "Replacement worker",
+                            "hostname": "localhost",
+                            "softwareVersion": "test-1.0",
+                            "maxConcurrentJobs": 2,
+                            "heartbeatIntervalSeconds": 60,
+                            "supportedJobTypes": ["SIMULATION"]
+                        }
+                        """.formatted(
+
+                                request.workerId(),
+
+                                replacementInstance
+                        ),
+
+                        WorkerRegistrationRequest.class
+                );
+
+        retirementLifecycle.replace(
+
+                registration,
+
+                request.workerInstanceId()
+        );
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+
+                replacementInstance,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT instance_id
+
+                        FROM workers
+
+                        WHERE id = ?
+                        """,
+
+                        UUID.class,
+
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertEquals(
+
+                request.workerInstanceId(),
+
+                jdbc.queryForObject(
+                        """
+                        SELECT worker_instance_id
+
+                        FROM execution_attempts
+
+                        WHERE execution_id = ?
+                        """,
+
+                        UUID.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+
+                "PENDING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM worker_assignment_inbox
+
+                        WHERE event_id = ?
+                        """,
+
+                        String.class,
+
+                        request.assignmentEventId()
+                )
+        );
+
+        assertEquals(
+
+                "APPLIED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM worker_result_inbox
+
+                        WHERE report_id = ?
+                        """,
+
+                        String.class,
+
+                        reportId
+                )
+        );
+
+        assertEquals(
+
+                "RELEASED",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM execution_leases
+
+                        WHERE execution_id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.executionRowId()
+                )
+        );
+
+        assertTrue(
+
+                grants.findGrant(request).isEmpty()
+        );
+
+        retirementLifecycle.ready(
+
+                request.workerId(),
+
+                replacementInstance
+        );
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+
+                "ONLINE",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+
+                        FROM workers
+
+                        WHERE id = ?
+                        """,
+
+                        String.class,
+
+                        fixture.workerRegistryId()
+                )
+        );
+    }
+
 }

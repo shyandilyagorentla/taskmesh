@@ -96,6 +96,7 @@ public class WorkerInternalSecurityConfig {
                                         "/api/internal/workers/offline",
                                         "/api/internal/workers/replace",
                                         "/api/internal/workers/assignments/receipt",
+                                        "/api/internal/workers/assignments/claim-next",
                                         "/api/internal/workers/results/receipt",
                                         "/api/internal/workers/heartbeat"
                                 )

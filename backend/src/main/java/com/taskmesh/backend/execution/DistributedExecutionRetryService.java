@@ -399,6 +399,40 @@ public class DistributedExecutionRetryService {
         );
     }
 
+    @Transactional(
+            readOnly = true,
+            isolation = Isolation.READ_COMMITTED
+    )
+    public List<Candidate> discoverAfter(int limit, long afterExecutionRowId) {
+
+        if (afterExecutionRowId < 0) {
+            throw new IllegalArgumentException(
+                    "Recovery cursor must not be negative"
+            );
+        }
+
+        if (limit < 1 || limit > MAX_BATCH_SIZE) {
+
+            throw new IllegalArgumentException(
+                    "Retry discovery limit must be between 1 and 100"
+            );
+        }
+
+        return List.copyOf(
+                queryCandidates(
+                        ELIGIBLE_SQL + """
+                                AND e.id > ?
+                        ORDER BY e.id ASC
+                        LIMIT ?
+                                """,
+
+                        afterExecutionRowId,
+
+                        limit
+                )
+        );
+    }
+
     /**
      * Performs one retry lifecycle transition.
      *
