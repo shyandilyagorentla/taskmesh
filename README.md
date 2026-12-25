@@ -228,3 +228,36 @@ as a production-ready distributed scheduling service.
 ## Author
 
 Shyandilya Gorentla
+
+
+## Phase 11 — Retry and Dead-Letter Management
+
+Phase 11 introduces:
+
+- Fixed and exponential retry policies.
+- Bounded exponential jitter.
+- Durable PostgreSQL retry scheduling.
+- Immutable execution engine ownership.
+- Automatic distributed execution enqueue.
+- Dead-letter registry and manual replay.
+- Idempotent replay requests.
+- Transactional Kafka replay events.
+- Distributed backend restart recovery.
+
+### Verification checkpoint
+
+| Metric | Result |
+|--------|-------:|
+| Automated tests passed | 2176 |
+| Test failures | 0 |
+| Test errors | 0 |
+| Skipped tests | 0 |
+| Database migrations | 22 |
+| Live distributed attempts | 20 |
+| Verified retry transitions | 12 |
+| Duplicate replay executions | 0 |
+| Unconsumed lifecycle events | 0 |
+
+See [Phase 11 documentation](docs/phase-11.md)
+for implementation details and verification scope.
+

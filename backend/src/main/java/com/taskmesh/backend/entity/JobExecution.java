@@ -2,8 +2,10 @@ package com.taskmesh.backend.entity;
 
 import com.taskmesh.common.domain.ExecutionStateMachine;
 import com.taskmesh.common.domain.ExecutionStatus;
+import com.taskmesh.common.domain.ExecutionEngine;
 import com.taskmesh.common.domain.JobPriority;
 import com.taskmesh.common.domain.JobType;
+import com.taskmesh.common.domain.RetryStrategy;
 import com.taskmesh.common.domain.TriggerType;
 
 import jakarta.persistence.Column;
@@ -99,8 +101,36 @@ public class JobExecution extends AbstractVersionedEntity {
     @Column(name = "retry_delay_seconds", nullable = false)
     private Integer retryDelaySeconds;
 
+    @Enumerated(EnumType.STRING)
+    @Column(
+            name = "retry_strategy",
+            nullable = false,
+            length = 20
+    )
+    private RetryStrategy retryStrategy = RetryStrategy.FIXED;
+
+    @Column(
+            name = "retry_max_delay_seconds",
+            nullable = false
+    )
+    private int retryMaxDelaySeconds = 3600;
+
+    @Column(
+            name = "retry_jitter_percent",
+            nullable = false
+    )
+    private int retryJitterPercent = 0;
+
+
     @Column(name = "attempt_count", nullable = false)
     private int attemptCount = 0;
+
+    @Enumerated(EnumType.STRING)
+    @Column(
+            name = "execution_engine",
+            length = 20
+    )
+    private ExecutionEngine executionEngine;
 
     @Column(name = "scheduled_at", nullable = false)
     private Instant scheduledAt;
@@ -241,6 +271,18 @@ public class JobExecution extends AbstractVersionedEntity {
         this.retryDelaySeconds = retryDelaySeconds;
     }
 
+    public ExecutionEngine getExecutionEngine() {
+
+        return executionEngine;
+    }
+
+    public void setExecutionEngine(
+            ExecutionEngine executionEngine
+    ) {
+
+        this.executionEngine = executionEngine;
+    }
+
     public int getAttemptCount() {
         return attemptCount;
     }
@@ -322,5 +364,41 @@ public class JobExecution extends AbstractVersionedEntity {
     ) {
         this.cancellationRequestedAt =
                 cancellationRequestedAt;
+    }
+
+    public RetryStrategy getRetryStrategy() {
+
+        return retryStrategy;
+    }
+
+    public void setRetryStrategy(
+            RetryStrategy retryStrategy
+    ) {
+
+        this.retryStrategy = retryStrategy;
+    }
+
+    public int getRetryMaxDelaySeconds() {
+
+        return retryMaxDelaySeconds;
+    }
+
+    public void setRetryMaxDelaySeconds(
+            int retryMaxDelaySeconds
+    ) {
+
+        this.retryMaxDelaySeconds = retryMaxDelaySeconds;
+    }
+
+    public int getRetryJitterPercent() {
+
+        return retryJitterPercent;
+    }
+
+    public void setRetryJitterPercent(
+            int retryJitterPercent
+    ) {
+
+        this.retryJitterPercent = retryJitterPercent;
     }
 }

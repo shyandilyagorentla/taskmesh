@@ -40,8 +40,71 @@ public final class ExecutionDtos {
             Instant cancellationRequestedAt,
             Instant createdAt,
             Instant updatedAt,
-            Long version
+            Long version,
+            RetryStrategy retryStrategy,
+            int retryMaxDelaySeconds,
+            int retryJitterPercent
     ) {
+
+        public ExecutionResponse(
+                UUID executionId,
+                Long jobId,
+                Long scheduleId,
+                Long triggeredBy,
+                TriggerType triggerType,
+                ExecutionStatus status,
+                JobType jobType,
+                JobPriority priority,
+                Map<String, Object> payload,
+                Integer timeoutSeconds,
+                Integer maxRetries,
+                Integer retryDelaySeconds,
+                int attemptCount,
+                Instant scheduledAt,
+                Instant availableAt,
+                Instant queuedAt,
+                Instant startedAt,
+                Instant completedAt,
+                Instant nextRetryAt,
+                Object resultPayload,
+                String errorMessage,
+                Instant cancellationRequestedAt,
+                Instant createdAt,
+                Instant updatedAt,
+                Long version
+        ) {
+
+            this(
+                    executionId,
+                    jobId,
+                    scheduleId,
+                    triggeredBy,
+                    triggerType,
+                    status,
+                    jobType,
+                    priority,
+                    payload,
+                    timeoutSeconds,
+                    maxRetries,
+                    retryDelaySeconds,
+                    attemptCount,
+                    scheduledAt,
+                    availableAt,
+                    queuedAt,
+                    startedAt,
+                    completedAt,
+                    nextRetryAt,
+                    resultPayload,
+                    errorMessage,
+                    cancellationRequestedAt,
+                    createdAt,
+                    updatedAt,
+                    version,
+                    RetryStrategy.FIXED,
+                    3600,
+                    0
+            );
+        }
     }
 
     public record ExecutionPageResponse(

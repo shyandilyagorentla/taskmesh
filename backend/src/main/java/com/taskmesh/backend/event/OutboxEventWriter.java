@@ -110,6 +110,14 @@ public class OutboxEventWriter {
                         Long.toString(schedule.scheduleId());
             }
 
+            case LifecycleEventPayloads.DeadLetterReplayLifecycle replay -> {
+
+                aggregateType = AggregateType.EXECUTION;
+
+                aggregateId =
+                        replay.executionId().toString();
+            }
+
             case LifecycleEventPayloads.ExecutionLifecycle execution -> {
 
                 aggregateType = AggregateType.EXECUTION;

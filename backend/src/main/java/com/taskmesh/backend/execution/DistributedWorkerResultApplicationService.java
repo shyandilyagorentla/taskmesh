@@ -18,6 +18,7 @@ import com.taskmesh.backend.execution
         .DistributedWorkerCapacityReleaseService.ReleaseMode;
 
 import com.taskmesh.common.domain.*;
+import com.taskmesh.common.execution.JobHandlerException.Code;
 
 import jakarta.persistence.EntityManager;
 
@@ -482,34 +483,43 @@ public class DistributedWorkerResultApplicationService {
                         receipt.reportedStatus()
                 );
 
-        boolean retryable =
-                "TRANSIENT_FAILURE".equals(code)
-                || "TIMED_OUT".equals(code);
+        final Code failureCode;
 
-        String message = switch (code) {
+        try {
 
-            case "INVALID_PAYLOAD" ->
+            failureCode = Code.valueOf(code);
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new IllegalStateException(
+                    "Unsupported result error code"
+            );
+        }
+
+        String message = switch (failureCode) {
+
+            case INVALID_PAYLOAD ->
                     "Handler payload validation failed";
 
-            case "HANDLER_NOT_FOUND" ->
+            case HANDLER_NOT_FOUND ->
                     "Required handler unavailable";
 
-            case "PERMANENT_FAILURE" ->
+            case PERMANENT_FAILURE ->
                     "Permanent execution failure";
 
-            case "TRANSIENT_FAILURE" ->
+            case TRANSIENT_FAILURE ->
                     "Transient execution failure";
 
-            case "TIMED_OUT" ->
+            case TIMED_OUT ->
                     "Execution deadline exceeded";
 
-            default ->
+            case CANCELLED ->
                     throw new IllegalStateException(
-                            "Unsupported result error code"
+                            "Cancellation must be resolved separately"
                     );
         };
 
-        if (timeout != "TIMED_OUT".equals(code)) {
+        if (timeout != (failureCode == Code.TIMED_OUT)) {
 
             throw new IllegalStateException(
                     "Worker outcome status mismatch"
@@ -543,11 +553,11 @@ public class DistributedWorkerResultApplicationService {
                 intermediateStatus
         );
 
-        boolean hasRemainingAttempts =
-                execution.getAttemptCount()
-                        < execution.getMaxRetries() + 1;
-
-        if (!retryable || !hasRemainingAttempts) {
+        if (!ExecutionRetryEligibilityPolicy.canRetry(
+                failureCode,
+                execution.getAttemptCount(),
+                execution.getMaxRetries()
+        )) {
 
             ExecutionStateMachine.validateTransition(
                     intermediateStatus,

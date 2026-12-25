@@ -111,6 +111,8 @@ public class DistributedExecutionRetryService {
 
             WHERE j.status = 'ACTIVE'
 
+              AND e.execution_engine = 'DISTRIBUTED'
+
               AND e.attempt_count > 0
 
               AND e.completed_at IS NULL
@@ -182,6 +184,9 @@ public class DistributedExecutionRetryService {
                       e.status = 'RETRY_SCHEDULED'
 
                       AND e.next_retry_at <=
+                          statement_timestamp()
+
+                      AND e.available_at <=
                           statement_timestamp()
 
                       AND e.attempt_count <
@@ -559,12 +564,16 @@ public class DistributedExecutionRetryService {
         if (execution.getStatus()
                 == ExecutionStatus.RETRY_SCHEDULED) {
 
-            if (candidate.nextRetryAt() == null
+            if (!ExecutionRetryTimestampPolicy.isDue(
+                    execution.getNextRetryAt(),
+                    execution.getAvailableAt(),
+                    now.toInstant()
+            )
 
-                    || candidate.nextRetryAt().isAfter(now)
-
-                    || execution.getAttemptCount()
-                        >= execution.getMaxRetries() + 1) {
+                    || !ExecutionRetryEligibilityPolicy.hasRemainingAttempts(
+                        execution.getAttemptCount(),
+                        execution.getMaxRetries()
+                )) {
 
                 return false;
             }
@@ -624,8 +633,10 @@ public class DistributedExecutionRetryService {
                     now
             );
 
-        } else if (execution.getAttemptCount()
-                >= execution.getMaxRetries() + 1) {
+        } else if (!ExecutionRetryEligibilityPolicy.hasRemainingAttempts(
+                        execution.getAttemptCount(),
+                        execution.getMaxRetries()
+                )) {
 
             target = ExecutionStatus.DEAD_LETTER;
 
@@ -682,9 +693,21 @@ public class DistributedExecutionRetryService {
                     target
             );
 
-            OffsetDateTime retryAt = now.plusSeconds(
-                    execution.getRetryDelaySeconds()
-            );
+            ExecutionRetryConfiguration retryConfiguration =
+                    new ExecutionRetryConfiguration(
+                            execution.getRetryStrategy(),
+                            execution.getMaxRetries(),
+                            execution.getRetryDelaySeconds(),
+                            execution.getRetryMaxDelaySeconds(),
+                            execution.getRetryJitterPercent()
+                    );
+
+            OffsetDateTime retryAt =
+                    ExecutionRetryTimestampPolicy.nextRetryAt(
+                            retryConfiguration,
+                            execution.getAttemptCount(),
+                            now.toInstant()
+                    ).atOffset(now.getOffset());
 
             updated = jdbc.update(
                     """
@@ -784,9 +807,10 @@ public class DistributedExecutionRetryService {
                         candidate.attemptNumber(),
 
                         "remainingAttempts",
-                        execution.getMaxRetries()
-                            + 1
-                            - execution.getAttemptCount()
+                        ExecutionRetryEligibilityPolicy.remainingAttempts(
+                                execution.getAttemptCount(),
+                                execution.getMaxRetries()
+                        )
                 )
         );
 
@@ -879,6 +903,26 @@ public class DistributedExecutionRetryService {
         state.put(
                 "attemptCount",
                 execution.getAttemptCount()
+        );
+
+        state.put(
+                "retryStrategy",
+                execution.getRetryStrategy().name()
+        );
+
+        state.put(
+                "retryDelaySeconds",
+                execution.getRetryDelaySeconds()
+        );
+
+        state.put(
+                "retryMaxDelaySeconds",
+                execution.getRetryMaxDelaySeconds()
+        );
+
+        state.put(
+                "retryJitterPercent",
+                execution.getRetryJitterPercent()
         );
 
         state.put(

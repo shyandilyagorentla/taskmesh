@@ -79,6 +79,10 @@ public class LocalExecutionProcessor {
 
         try (var reservation = available.orElseThrow()) {
 
+            // Recover durable retry state before
+            // discovering and claiming queued work.
+            queueService.advanceRetries(batchSize);
+
             queueService.enqueueDue(
                     Instant.now(),
                     batchSize

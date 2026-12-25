@@ -108,6 +108,89 @@ public class LifecycleEventService {
         );
     }
 
+
+    public EventEnvelope appendDeadLetterReplay(
+
+            JobExecution original,
+
+            JobExecution replacement,
+
+            long requestedBy,
+
+            java.util.UUID requestId,
+
+            long deadLetterVersion,
+
+            Instant replayedAt
+
+    ) {
+
+        Objects.requireNonNull(original);
+        Objects.requireNonNull(replacement);
+        Objects.requireNonNull(replayedAt);
+
+        if (original.getStatus()
+                != com.taskmesh.common.domain.ExecutionStatus.DEAD_LETTER
+
+                || replacement.getStatus()
+                != com.taskmesh.common.domain.ExecutionStatus.SCHEDULED
+
+                || replacement.getAttemptCount() != 0
+
+                || !Objects.equals(
+                        original.getJobId(),
+                        replacement.getJobId()
+                )
+
+                || !Objects.equals(
+                        replacement.getTriggeredBy(),
+                        requestedBy
+                )
+
+                || !Objects.equals(
+                        replacement.getScheduledAt(),
+                        replayedAt
+                )) {
+
+            throw new IllegalArgumentException(
+                    "Invalid dead-letter replay event state"
+            );
+        }
+
+        persistedId(original.getId());
+
+        persistedId(replacement.getId());
+
+        var payload =
+                new LifecycleEventPayloads.DeadLetterReplayLifecycle(
+
+                        original.getExecutionId(),
+
+                        replacement.getExecutionId(),
+
+                        persistedId(original.getJobId()),
+
+                        requestId,
+
+                        requestedBy,
+
+                        original.getCompletedAt(),
+
+                        replayedAt,
+
+                        deadLetterVersion
+                );
+
+        return writer.append(
+
+                EventType.EXECUTION_DEAD_LETTER_REPLAYED,
+
+                payload,
+
+                replayedAt
+        );
+    }
+
     private static long persistedId(Long id) {
 
         if (id == null || id <= 0) {

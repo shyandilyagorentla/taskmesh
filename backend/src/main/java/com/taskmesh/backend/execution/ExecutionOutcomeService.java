@@ -173,6 +173,9 @@ public class ExecutionOutcomeService {
 
         return execution != null
 
+                && execution.getExecutionEngine()
+                    == ExecutionEngine.LOCAL
+
                 && execution.getStatus()
                     == ExecutionStatus.RUNNING
 
@@ -271,12 +274,11 @@ public class ExecutionOutcomeService {
                 )
         );
 
-        boolean hasRemainingAttempts =
-                execution.getAttemptCount()
-                    < execution.getMaxRetries() + 1;
-
-        if (!outcome.retryable()
-                || !hasRemainingAttempts) {
+        if (!ExecutionRetryEligibilityPolicy.canRetry(
+                outcome.errorCode(),
+                execution.getAttemptCount(),
+                execution.getMaxRetries()
+        )) {
 
             execution.transitionTo(
                     ExecutionStatus.DEAD_LETTER

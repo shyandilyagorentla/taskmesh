@@ -157,6 +157,18 @@ public class ScheduledExecutionGenerator {
                 job.getRetryDelaySeconds()
         );
 
+        execution.setRetryStrategy(
+                job.getRetryStrategy()
+        );
+
+        execution.setRetryMaxDelaySeconds(
+                job.getRetryMaxDelaySeconds()
+        );
+
+        execution.setRetryJitterPercent(
+                job.getRetryJitterPercent()
+        );
+
         execution.setAttemptCount(0);
         execution.setScheduledAt(scheduledAt);
         execution.setAvailableAt(now);

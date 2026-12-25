@@ -12454,4 +12454,325 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    @Test
+    void shouldPersistLegacyFixedRetryDelay() {
+
+        Fixture fixture = createClaimedFixture();
+
+        verifyPersistedRetryDelay(
+                fixture,
+                10,
+                10
+        );
+    }
+
+    @Test
+    void shouldPersistFirstExponentialRetryDelay() {
+
+        Fixture fixture = createClaimedFixture();
+
+        configureExponentialRetry(
+                fixture,
+                120,
+                0
+        );
+
+        verifyPersistedRetryDelay(
+                fixture,
+                10,
+                10
+        );
+    }
+
+    @Test
+    void shouldDoubleDelayForSecondExponentialRetry() {
+
+        Fixture first = createClaimedFixture();
+
+        configureExponentialRetry(
+                first,
+                120,
+                0
+        );
+
+        applyRetryableFailure(
+                first,
+                "TRANSIENT_FAILURE"
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        assertRetryOwnershipGeneration(
+                second,
+                2,
+                2L
+        );
+
+        verifyPersistedRetryDelay(
+                second,
+                20,
+                20
+        );
+    }
+
+    @Test
+    void shouldCapThirdExponentialRetryDelay() {
+
+        Fixture first = createClaimedFixture();
+
+        configureExponentialRetry(
+                first,
+                25,
+                0
+        );
+
+        applyRetryableFailure(
+                first,
+                "TRANSIENT_FAILURE"
+        );
+
+        Fixture second =
+                requeueAndClaimNextGeneration(first, 1L);
+
+        applyRetryableFailure(
+                second,
+                "TRANSIENT_FAILURE"
+        );
+
+        Fixture third =
+                requeueAndClaimNextGeneration(second, 2L);
+
+        assertRetryOwnershipGeneration(
+                third,
+                3,
+                3L
+        );
+
+        verifyPersistedRetryDelay(
+                third,
+                25,
+                25
+        );
+    }
+
+    @Test
+    void shouldPersistBoundedJitterWithoutResampling() {
+
+        Fixture fixture = createClaimedFixture();
+
+        configureExponentialRetry(
+                fixture,
+                12,
+                50
+        );
+
+        verifyPersistedRetryDelay(
+                fixture,
+                10,
+                12
+        );
+    }
+
+    private void configureExponentialRetry(
+            Fixture fixture,
+            int maximumDelay,
+            int jitter
+    ) {
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET retry_strategy = 'EXPONENTIAL',
+
+                            retry_max_delay_seconds = ?,
+
+                            retry_jitter_percent = ?
+
+                        WHERE id = ?
+                        """,
+                        maximumDelay,
+                        jitter,
+                        fixture.executionRowId()
+                )
+        );
+
+        // The parent job deliberately retains its
+        // original FIXED configuration.
+
+        assertEquals(
+                "FIXED",
+                jdbc.queryForObject(
+                        """
+                        SELECT retry_strategy
+                        FROM jobs
+                        WHERE id = ?
+                        """,
+                        String.class,
+                        fixture.jobId()
+                )
+        );
+    }
+
+    private void verifyPersistedRetryDelay(
+            Fixture fixture,
+            int minimumDelay,
+            int maximumDelay
+    ) {
+
+        applyRetryableFailure(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        var candidate =
+                findRetryCandidate(fixture);
+
+        long previousEvents =
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                );
+
+        assertTrue(
+                retryService.advance(candidate)
+        );
+
+        assertEquals(
+                "RETRY_SCHEDULED",
+                executionStatus(fixture)
+        );
+
+        var nextRetryAt = jdbc.queryForObject(
+                """
+                SELECT next_retry_at
+                FROM job_executions
+                WHERE id = ?
+                """,
+                OffsetDateTime.class,
+                fixture.executionRowId()
+        );
+
+        assertNotNull(nextRetryAt);
+
+        var availableAt = jdbc.queryForObject(
+                """
+                SELECT available_at
+                FROM job_executions
+                WHERE id = ?
+                """,
+                OffsetDateTime.class,
+                fixture.executionRowId()
+        );
+
+        assertEquals(
+                nextRetryAt,
+                availableAt
+        );
+
+        var delay = jdbc.queryForObject(
+                """
+                SELECT EXTRACT(
+                    EPOCH FROM (
+                        e.next_retry_at - o.occurred_at
+                    )
+                )
+
+                FROM job_executions e
+
+                JOIN LATERAL (
+
+                    SELECT occurred_at
+
+                    FROM outbox_events
+
+                    WHERE aggregate_type = 'EXECUTION'
+
+                      AND aggregate_id = e.execution_id::text
+
+                      AND event_type =
+                          'EXECUTION_RETRY_SCHEDULED'
+
+                    ORDER BY occurred_at DESC, id DESC
+
+                    LIMIT 1
+
+                ) o ON true
+
+                WHERE e.id = ?
+                """,
+                java.math.BigDecimal.class,
+                fixture.executionRowId()
+        );
+
+        assertNotNull(delay);
+
+        int actualDelay = delay.intValueExact();
+
+        assertTrue(
+                actualDelay >= minimumDelay,
+                "Retry delay below minimum: " + actualDelay
+        );
+
+        assertTrue(
+                actualDelay <= maximumDelay,
+                "Retry delay exceeds maximum: " + actualDelay
+        );
+
+        assertEquals(
+                previousEvents + 1,
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+
+        // The same stale candidate cannot create
+        // another retry or resample the jitter.
+
+        assertFalse(
+                retryService.advance(candidate)
+        );
+
+        assertEquals(
+                nextRetryAt,
+                jdbc.queryForObject(
+                        """
+                        SELECT next_retry_at
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+                        OffsetDateTime.class,
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+                previousEvents + 1,
+                countRetryEvent(
+                        fixture,
+                        "EXECUTION_RETRY_SCHEDULED"
+                )
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture)
+        );
+
+        assertEquals(
+                (long) candidate.attemptNumber(),
+                countAttempts(fixture)
+        );
+
+        assertEquals(
+                1L,
+                countLeases(fixture)
+        );
+    }
+
 }

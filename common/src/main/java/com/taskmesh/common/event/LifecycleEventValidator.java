@@ -176,10 +176,89 @@ public final class LifecycleEventValidator {
         return schedule.toPayload();
     }
 
+
+    private static Map<String, Object> validateDeadLetterReplay(
+
+            EventEnvelope event,
+
+            Map<String, Object> payload
+
+    ) {
+
+        requireFields(
+
+                payload,
+
+                "executionId",
+
+                "replayExecutionId",
+
+                "jobId",
+
+                "replayRequestId",
+
+                "replayRequestedBy",
+
+                "deadLetteredAt",
+
+                "replayedAt",
+
+                "deadLetterVersion"
+        );
+
+        DeadLetterReplayLifecycle replay =
+                new DeadLetterReplayLifecycle(
+
+                        uuid(payload, "executionId"),
+
+                        uuid(payload, "replayExecutionId"),
+
+                        integer(payload, "jobId"),
+
+                        uuid(payload, "replayRequestId"),
+
+                        integer(payload, "replayRequestedBy"),
+
+                        timestamp(payload, "deadLetteredAt"),
+
+                        timestamp(payload, "replayedAt"),
+
+                        integer(payload, "deadLetterVersion")
+                );
+
+        requireIdentity(
+
+                event.aggregateId(),
+
+                replay.executionId().toString()
+        );
+
+        if (!event.occurredAt().equals(
+                replay.replayedAt()
+        )) {
+
+            throw invalid(
+                    "Replay event timestamp mismatch"
+            );
+        }
+
+        return replay.toPayload();
+    }
+
     private static Map<String, Object> validateExecution(
             EventEnvelope event,
             Map<String, Object> payload
     ) {
+
+        if (event.eventType()
+                == EventType.EXECUTION_DEAD_LETTER_REPLAYED) {
+
+            return validateDeadLetterReplay(
+                    event,
+                    payload
+            );
+        }
+
 
         requireFields(
                 payload,

@@ -886,4 +886,120 @@ class ScheduledExecutionGenerationIntegrationTest {
 
         assertEquals(1L, count);
     }
+
+
+    @Test
+    void shouldPreserveScheduledExecutionRetryPolicySnapshot() {
+
+        Job parent = job(JobStatus.ACTIVE);
+
+        parent.setRetryStrategy(
+                RetryStrategy.EXPONENTIAL
+        );
+
+        parent.setRetryMaxDelaySeconds(120);
+
+        parent.setRetryJitterPercent(25);
+
+        parent = jobRepository.saveAndFlush(parent);
+
+        Long parentId = parent.getId();
+
+        JobSchedule schedule = schedule(
+                parent,
+                ScheduleType.ONE_TIME
+        );
+
+        assertEquals(
+                1,
+                poll(START).created()
+        );
+
+        JobSchedule persisted = reload(schedule);
+
+        JobExecution snapshot = execution(persisted);
+
+        Long executionId = snapshot.getId();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                snapshot.getRetryStrategy()
+        );
+
+        assertEquals(
+                120,
+                snapshot.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                snapshot.getRetryJitterPercent()
+        );
+
+        assertEquals(
+                15,
+                snapshot.getRetryDelaySeconds()
+        );
+
+        assertEquals(
+                2,
+                snapshot.getMaxRetries()
+        );
+
+        // Modify the parent after the scheduled
+        // execution has already been generated.
+
+        Job updated = jobRepository
+                .findById(parentId)
+                .orElseThrow();
+
+        updated.setStatus(JobStatus.PAUSED);
+
+        updated.setRetryStrategy(
+                RetryStrategy.FIXED
+        );
+
+        updated.setRetryDelaySeconds(30);
+
+        updated.setRetryMaxDelaySeconds(300);
+
+        updated.setRetryJitterPercent(0);
+
+        updated.setMaxRetries(5);
+
+        jobRepository.saveAndFlush(updated);
+
+        entityManager.clear();
+
+        JobExecution unchanged =
+                executionRepository
+                        .findById(executionId)
+                        .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                unchanged.getRetryStrategy()
+        );
+
+        assertEquals(
+                120,
+                unchanged.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                unchanged.getRetryJitterPercent()
+        );
+
+        assertEquals(
+                15,
+                unchanged.getRetryDelaySeconds()
+        );
+
+        assertEquals(
+                2,
+                unchanged.getMaxRetries()
+        );
+    }
+
 }

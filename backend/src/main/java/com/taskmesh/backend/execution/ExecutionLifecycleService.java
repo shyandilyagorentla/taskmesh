@@ -9,6 +9,7 @@ import com.taskmesh.backend.repository.AuditLogRepository;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 
 import com.taskmesh.common.domain.*;
+import com.taskmesh.common.execution.JobHandlerException;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
@@ -105,6 +106,275 @@ public class ExecutionLifecycleService {
         return true;
     }
 
+    /**
+     * Persists a retry timestamp for a failed local execution.
+     *
+     * Scheduling does not consume another attempt.
+     * The persisted retry timestamp is never resampled.
+     */
+    @Transactional
+    public boolean scheduleRetry(
+            Long jobId,
+            Long executionId,
+            Instant referenceTime
+    ) {
+
+        return scheduleRetry(
+                jobId,
+                executionId,
+                referenceTime,
+                null
+        );
+    }
+
+    @Transactional
+    public boolean scheduleRetry(
+            Long jobId,
+            Long executionId,
+            Instant referenceTime,
+            Long expectedVersion
+    ) {
+
+        Instant now = java.util.Objects
+                .requireNonNull(referenceTime)
+                .truncatedTo(ChronoUnit.MICROS);
+
+        JobExecution execution = lockEligibleExecution(
+                jobId,
+                executionId
+        );
+
+        if (execution == null
+
+                || (expectedVersion != null
+
+                    && !java.util.Objects.equals(
+                            expectedVersion,
+                            execution.getVersion()
+                    ))
+
+                || execution.getExecutionEngine()
+                    != ExecutionEngine.LOCAL
+
+                || execution.getAttemptCount() < 1
+
+                || execution.getStartedAt() == null
+
+                || execution.getStartedAt().isAfter(now)
+
+                || execution.getCompletedAt() != null
+
+                || execution.getCancellationRequestedAt() != null
+
+                || execution.getResultPayload() != null
+
+                || execution.getNextRetryAt() != null
+
+                || !hasAttemptCapacity(execution)
+
+                || !canClaimLocally(execution)) {
+
+            return false;
+        }
+
+        JobHandlerException.Code failureCode =
+                retryableLocalFailure(execution);
+
+        if (failureCode == null
+
+                || !ExecutionRetryEligibilityPolicy.canRetry(
+                        failureCode,
+                        execution.getAttemptCount(),
+                        execution.getMaxRetries()
+                )) {
+
+            return false;
+        }
+
+        ExecutionRetryConfiguration configuration =
+                new ExecutionRetryConfiguration(
+
+                        execution.getRetryStrategy(),
+
+                        execution.getMaxRetries(),
+
+                        execution.getRetryDelaySeconds(),
+
+                        execution.getRetryMaxDelaySeconds(),
+
+                        execution.getRetryJitterPercent()
+                );
+
+        Instant retryAt =
+                ExecutionRetryTimestampPolicy.nextRetryAt(
+                        configuration,
+                        execution.getAttemptCount(),
+                        now
+                );
+
+        Map<String, Object> previous =
+                snapshot(execution);
+
+        execution.transitionTo(
+                ExecutionStatus.RETRY_SCHEDULED
+        );
+
+        execution.setNextRetryAt(retryAt);
+
+        execution.setAvailableAt(retryAt);
+
+        executionRepository.saveAndFlush(execution);
+
+        recordAudit(
+                execution,
+                "EXECUTION_RETRY_SCHEDULED",
+                previous,
+                now
+        );
+
+        return true;
+    }
+
+    private static JobHandlerException.Code retryableLocalFailure(
+            JobExecution execution
+    ) {
+
+        String error = execution.getErrorMessage();
+
+        if (error == null) {
+
+            return null;
+        }
+
+        if (execution.getStatus() == ExecutionStatus.FAILED
+
+                && error.startsWith("TRANSIENT_FAILURE:")) {
+
+            return JobHandlerException.Code.TRANSIENT_FAILURE;
+        }
+
+        if (execution.getStatus() == ExecutionStatus.TIMED_OUT
+
+                && error.startsWith("TIMED_OUT:")) {
+
+            return JobHandlerException.Code.TIMED_OUT;
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns a due local retry to the execution queue.
+     *
+     * The parent job and execution are locked before
+     * eligibility is revalidated.
+     *
+     * Requeuing does not consume an execution attempt.
+     * Attempt count increases only on successful claim.
+     */
+    @Transactional
+    public boolean requeueRetry(
+            Long jobId,
+            Long executionId,
+            Instant referenceTime
+    ) {
+
+        return requeueRetry(
+                jobId,
+                executionId,
+                referenceTime,
+                null
+        );
+    }
+
+    @Transactional
+    public boolean requeueRetry(
+            Long jobId,
+            Long executionId,
+            Instant referenceTime,
+            Long expectedVersion
+    ) {
+
+        Instant now = java.util.Objects
+                .requireNonNull(referenceTime)
+                .truncatedTo(ChronoUnit.MICROS);
+
+        JobExecution execution = lockEligibleExecution(
+                jobId,
+                executionId
+        );
+
+        if (execution == null
+
+                || (expectedVersion != null
+
+                    && !java.util.Objects.equals(
+                            expectedVersion,
+                            execution.getVersion()
+                    ))
+
+                || execution.getStatus()
+                    != ExecutionStatus.RETRY_SCHEDULED
+
+                || execution.getExecutionEngine()
+                    != ExecutionEngine.LOCAL
+
+                || execution.getAttemptCount() < 1
+
+                || execution.getStartedAt() == null
+
+                || execution.getStartedAt().isAfter(now)
+
+                || execution.getCompletedAt() != null
+
+                || execution.getCancellationRequestedAt() != null
+
+                || execution.getResultPayload() != null
+
+                || !hasAttemptCapacity(execution)
+
+                || !canClaimLocally(execution)
+
+                || !ExecutionRetryTimestampPolicy.isDue(
+                        execution.getNextRetryAt(),
+                        execution.getAvailableAt(),
+                        now
+                )) {
+
+            return false;
+        }
+
+        Map<String, Object> previous =
+                snapshot(execution);
+
+        execution.transitionTo(
+                ExecutionStatus.QUEUED
+        );
+
+        execution.setQueuedAt(now);
+
+        execution.setStartedAt(null);
+
+        execution.setCompletedAt(null);
+
+        execution.setNextRetryAt(null);
+
+        execution.setResultPayload(null);
+
+        execution.setErrorMessage(null);
+
+        executionRepository.saveAndFlush(execution);
+
+        recordAudit(
+                execution,
+                "EXECUTION_QUEUED",
+                previous,
+                now
+        );
+
+        return true;
+    }
+
     @Transactional
     public Optional<ClaimedExecution> claim(
             Long jobId,
@@ -123,6 +393,7 @@ public class ExecutionLifecycleService {
         if (execution == null
                 || execution.getStatus()
                     != ExecutionStatus.QUEUED
+                || !canClaimLocally(execution)
                 || execution.getAvailableAt().isAfter(now)
                 || execution.getQueuedAt() == null
                 || execution.getQueuedAt().isAfter(now)
@@ -132,6 +403,10 @@ public class ExecutionLifecycleService {
         }
 
         Map<String, Object> previous = snapshot(execution);
+
+        execution.setExecutionEngine(
+                ExecutionEngine.LOCAL
+        );
 
         execution.transitionTo(ExecutionStatus.RUNNING);
 
@@ -208,12 +483,71 @@ public class ExecutionLifecycleService {
         return execution;
     }
 
+    private boolean canClaimLocally(
+            JobExecution execution
+    ) {
+
+        ExecutionEngine engine =
+                execution.getExecutionEngine();
+
+        if (engine == ExecutionEngine.DISTRIBUTED) {
+
+            return false;
+        }
+
+        if (engine == null
+                && execution.getAttemptCount() != 0) {
+
+            // Never infer ownership for an unresolved
+            // historical execution.
+            return false;
+        }
+
+        // Called while the parent job and execution
+        // are locked. Existing distributed ownership
+        // evidence must never be bypassed.
+
+        Object eligible = entityManager.createNativeQuery(
+                """
+                SELECT
+
+                    NOT EXISTS (
+
+                        SELECT 1
+
+                        FROM execution_attempts a
+
+                        WHERE a.execution_id = :id
+                    )
+
+                    AND NOT EXISTS (
+
+                        SELECT 1
+
+                        FROM execution_assignment_intents i
+
+                        WHERE i.execution_row_id = :id
+
+                          AND i.status = 'OPEN'
+                    )
+                """
+        ).setParameter(
+                "id",
+                execution.getId()
+        ).getSingleResult();
+
+        return Boolean.TRUE.equals(eligible);
+    }
+
     private boolean hasAttemptCapacity(
             JobExecution execution
     ) {
 
-        return execution.getAttemptCount()
-                < execution.getMaxRetries() + 1;
+        return ExecutionRetryEligibilityPolicy
+                .hasRemainingAttempts(
+                        execution.getAttemptCount(),
+                        execution.getMaxRetries()
+                );
     }
 
     private static Map<String, Object> snapshot(
@@ -243,6 +577,23 @@ public class ExecutionLifecycleService {
         );
 
         state.put(
+                "availableAt",
+                timestamp(execution.getAvailableAt())
+        );
+
+        state.put(
+                "nextRetryAt",
+                timestamp(execution.getNextRetryAt())
+        );
+
+        state.put(
+                "executionEngine",
+                execution.getExecutionEngine() == null
+                        ? null
+                        : execution.getExecutionEngine().name()
+        );
+
+        state.put(
                 "version",
                 execution.getVersion()
         );
@@ -261,6 +612,23 @@ public class ExecutionLifecycleService {
             JobExecution execution,
             String action,
             Map<String, Object> previous
+    ) {
+
+        recordAudit(
+                execution,
+                action,
+                previous,
+                action.equals("EXECUTION_QUEUED")
+                        ? execution.getQueuedAt()
+                        : execution.getStartedAt()
+        );
+    }
+
+    private void recordAudit(
+            JobExecution execution,
+            String action,
+            Map<String, Object> previous,
+            Instant occurredAt
     ) {
 
         AuditLog audit = new AuditLog();
@@ -293,9 +661,7 @@ public class ExecutionLifecycleService {
         lifecycleEvents.appendExecution(
                 EventType.valueOf(action),
                 execution,
-                action.equals("EXECUTION_QUEUED")
-                        ? execution.getQueuedAt()
-                        : execution.getStartedAt()
+                occurredAt
         );
     }
 }

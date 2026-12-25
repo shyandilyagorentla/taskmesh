@@ -80,7 +80,8 @@ public final class EventRouting {
                  EXECUTION_RETRY_SCHEDULED,
                  EXECUTION_CANCEL_REQUESTED,
                  EXECUTION_CANCELLED,
-                 EXECUTION_DEAD_LETTERED -> {
+                 EXECUTION_DEAD_LETTERED,
+                 EXECUTION_DEAD_LETTER_REPLAYED -> {
 
                 requireAggregate(
                         aggregateType,

@@ -3,6 +3,7 @@ package com.taskmesh.backend.entity;
 import com.taskmesh.common.domain.JobPriority;
 import com.taskmesh.common.domain.JobStatus;
 import com.taskmesh.common.domain.JobType;
+import com.taskmesh.common.domain.RetryStrategy;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -70,6 +71,27 @@ public class Job extends AbstractVersionedEntity {
 
     @Column(name = "retry_delay_seconds", nullable = false)
     private int retryDelaySeconds = 10;
+
+    @Enumerated(EnumType.STRING)
+    @Column(
+            name = "retry_strategy",
+            nullable = false,
+            length = 20
+    )
+    private RetryStrategy retryStrategy = RetryStrategy.FIXED;
+
+    @Column(
+            name = "retry_max_delay_seconds",
+            nullable = false
+    )
+    private int retryMaxDelaySeconds = 3600;
+
+    @Column(
+            name = "retry_jitter_percent",
+            nullable = false
+    )
+    private int retryJitterPercent = 0;
+
 
     public Job() {
     }
@@ -156,5 +178,41 @@ public class Job extends AbstractVersionedEntity {
             int retryDelaySeconds
     ) {
         this.retryDelaySeconds = retryDelaySeconds;
+    }
+
+    public RetryStrategy getRetryStrategy() {
+
+        return retryStrategy;
+    }
+
+    public void setRetryStrategy(
+            RetryStrategy retryStrategy
+    ) {
+
+        this.retryStrategy = retryStrategy;
+    }
+
+    public int getRetryMaxDelaySeconds() {
+
+        return retryMaxDelaySeconds;
+    }
+
+    public void setRetryMaxDelaySeconds(
+            int retryMaxDelaySeconds
+    ) {
+
+        this.retryMaxDelaySeconds = retryMaxDelaySeconds;
+    }
+
+    public int getRetryJitterPercent() {
+
+        return retryJitterPercent;
+    }
+
+    public void setRetryJitterPercent(
+            int retryJitterPercent
+    ) {
+
+        this.retryJitterPercent = retryJitterPercent;
     }
 }

@@ -648,4 +648,130 @@ class ExecutionManagementIntegrationTest {
                 .andExpect(jsonPath("$.errorCode")
                         .value("INVALID_EXECUTION_TRANSITION"));
     }
+
+
+    @Test
+    void shouldPreserveManualExecutionRetryPolicySnapshot()
+            throws Exception {
+
+        Job parent = job(JobStatus.ACTIVE);
+
+        parent.setRetryStrategy(
+                RetryStrategy.EXPONENTIAL
+        );
+
+        parent.setRetryMaxDelaySeconds(120);
+        parent.setRetryJitterPercent(25);
+
+        parent = jobRepository.saveAndFlush(parent);
+
+        Long parentId = parent.getId();
+
+        trigger(owner, parent)
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.triggerType")
+                        .value("MANUAL"))
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryDelaySeconds")
+                        .value(15))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(120))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(25))
+                .andExpect(jsonPath("$.maxRetries")
+                        .value(2))
+                .andExpect(jsonPath("$.attemptCount")
+                        .value(0));
+
+        entityManager.flush();
+        entityManager.clear();
+
+        JobExecution snapshot = executionRepository
+                .findByJobId(
+                        parentId,
+                        PageRequest.of(0, 1)
+                )
+                .getContent()
+                .getFirst();
+
+        UUID executionId = snapshot.getExecutionId();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                snapshot.getRetryStrategy()
+        );
+
+        assertEquals(
+                120,
+                snapshot.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                snapshot.getRetryJitterPercent()
+        );
+
+        Job updated = jobRepository
+                .findById(parentId)
+                .orElseThrow();
+
+        updated.setStatus(JobStatus.PAUSED);
+
+        updated.setRetryStrategy(
+                RetryStrategy.FIXED
+        );
+
+        updated.setRetryDelaySeconds(30);
+        updated.setRetryMaxDelaySeconds(300);
+        updated.setRetryJitterPercent(0);
+        updated.setMaxRetries(5);
+
+        jobRepository.saveAndFlush(updated);
+
+        entityManager.clear();
+
+        JobExecution unchanged = executionRepository
+                .findByExecutionId(executionId)
+                .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                unchanged.getRetryStrategy()
+        );
+
+        assertEquals(
+                15,
+                unchanged.getRetryDelaySeconds()
+        );
+
+        assertEquals(
+                120,
+                unchanged.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                unchanged.getRetryJitterPercent()
+        );
+
+        assertEquals(
+                2,
+                unchanged.getMaxRetries()
+        );
+
+        retrieve(owner, unchanged)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryDelaySeconds")
+                        .value(15))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(120))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(25))
+                .andExpect(jsonPath("$.maxRetries")
+                        .value(2));
+    }
+
 }

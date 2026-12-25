@@ -641,8 +641,10 @@ public class DistributedExecutionLeaseRecoveryService {
         );
 
         boolean hasRemainingAttempts =
-                execution.getAttemptCount()
-                        < execution.getMaxRetries() + 1;
+                ExecutionRetryEligibilityPolicy.hasRemainingAttempts(
+                        execution.getAttemptCount(),
+                        execution.getMaxRetries()
+                );
 
         if (!hasRemainingAttempts) {
 

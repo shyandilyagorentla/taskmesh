@@ -524,4 +524,367 @@ class JobManagementIntegrationTest {
         assertEquals(1L, createdCount);
         assertEquals(1L, updatedCount);
     }
+
+
+    private String retryConfiguration(
+            String name,
+            String strategy,
+            int maximumDelay,
+            int jitter
+    ) {
+
+        String original =
+                configuration(name).stripTrailing();
+
+        return original.substring(
+                0,
+                original.length() - 1
+        ) + """
+                ,
+                "retryStrategy": "%s",
+                "retryMaxDelaySeconds": %d,
+                "retryJitterPercent": %d
+                }
+                """.formatted(
+                        strategy,
+                        maximumDelay,
+                        jitter
+                );
+    }
+
+    @Test
+    void shouldCreateJobWithExponentialRetryPolicy()
+            throws Exception {
+
+        AppUser operator = createUser(
+                UserRole.OPERATOR
+        );
+
+        String response = create(
+                operator,
+                retryConfiguration(
+                        "Exponential Retry Job",
+                        "EXPONENTIAL",
+                        120,
+                        25
+                )
+        )
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(120))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(25))
+                .andExpect(jsonPath("$.retryDelaySeconds")
+                        .value(10))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        Number id = JsonPath.read(response, "$.id");
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job stored = jobRepository
+                .findById(id.longValue())
+                .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                stored.getRetryStrategy()
+        );
+
+        assertEquals(
+                120,
+                stored.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                stored.getRetryJitterPercent()
+        );
+
+        retrieve(operator, stored.getId())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(120))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(25));
+    }
+
+    @Test
+    void shouldPreserveLegacyRetryPolicyDefaults()
+            throws Exception {
+
+        AppUser operator = createUser(
+                UserRole.OPERATOR
+        );
+
+        String response = create(
+                operator,
+                configuration("Legacy Retry Job")
+        )
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("FIXED"))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(3600))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(0))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        Number id = JsonPath.read(response, "$.id");
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job stored = jobRepository
+                .findById(id.longValue())
+                .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.FIXED,
+                stored.getRetryStrategy()
+        );
+
+        assertEquals(
+                3600,
+                stored.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                0,
+                stored.getRetryJitterPercent()
+        );
+    }
+
+    @Test
+    void shouldPreserveOmittedRetryFieldsDuringUpdate()
+            throws Exception {
+
+        AppUser operator = createUser(
+                UserRole.OPERATOR
+        );
+
+        Job job = createStoredJob(operator);
+
+        job.setRetryStrategy(
+                RetryStrategy.EXPONENTIAL
+        );
+
+        job.setRetryMaxDelaySeconds(120);
+        job.setRetryJitterPercent(25);
+
+        job = jobRepository.saveAndFlush(job);
+
+        Long jobId = job.getId();
+
+        update(
+                operator,
+                jobId,
+                job.getVersion(),
+                "Updated Exponential Job"
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(120))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(25));
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job stored = jobRepository
+                .findById(jobId)
+                .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                stored.getRetryStrategy()
+        );
+
+        assertEquals(
+                120,
+                stored.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                25,
+                stored.getRetryJitterPercent()
+        );
+    }
+
+    @Test
+    void shouldUpdateAndAuditRetryPolicy()
+            throws Exception {
+
+        AppUser operator = createUser(
+                UserRole.OPERATOR
+        );
+
+        String response = create(
+                operator,
+                configuration("Audited Retry Job")
+        )
+                .andExpect(status().isCreated())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        Number id = JsonPath.read(response, "$.id");
+
+        Long jobId = id.longValue();
+
+        Job job = jobRepository
+                .findById(jobId)
+                .orElseThrow();
+
+        long previousVersion = job.getVersion();
+
+        String body = """
+                {
+                    "configuration": %s,
+                    "expectedVersion": %d
+                }
+                """.formatted(
+                        retryConfiguration(
+                                "Audited Retry Job",
+                                "EXPONENTIAL",
+                                300,
+                                50
+                        ),
+                        previousVersion
+                );
+
+        mockMvc.perform(
+                put("/api/jobs/{id}", jobId)
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(operator)
+                        )
+                        .contentType(
+                                MediaType.APPLICATION_JSON
+                        )
+                        .content(body)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retryStrategy")
+                        .value("EXPONENTIAL"))
+                .andExpect(jsonPath("$.retryMaxDelaySeconds")
+                        .value(300))
+                .andExpect(jsonPath("$.retryJitterPercent")
+                        .value(50))
+                .andExpect(jsonPath("$.version")
+                        .value(previousVersion + 1));
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job stored = jobRepository
+                .findById(jobId)
+                .orElseThrow();
+
+        assertEquals(
+                RetryStrategy.EXPONENTIAL,
+                stored.getRetryStrategy()
+        );
+
+        assertEquals(
+                300,
+                stored.getRetryMaxDelaySeconds()
+        );
+
+        assertEquals(
+                50,
+                stored.getRetryJitterPercent()
+        );
+
+        Long auditCount = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+
+                FROM audit_logs
+
+                WHERE resource_type = 'JOB'
+
+                  AND resource_id = ?
+
+                  AND action = 'JOB_UPDATED'
+
+                  AND outcome = 'SUCCESS'
+
+                  AND previous_state ->> 'retryStrategy'
+                      = 'FIXED'
+
+                  AND new_state ->> 'retryStrategy'
+                      = 'EXPONENTIAL'
+
+                  AND new_state ->> 'retryMaxDelaySeconds'
+                      = '300'
+
+                  AND new_state ->> 'retryJitterPercent'
+                      = '50'
+                """,
+                Long.class,
+                jobId.toString()
+        );
+
+        assertEquals(1L, auditCount);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "EXPONENTIAL, 5, 0",
+        "EXPONENTIAL, 3601, 0",
+        "EXPONENTIAL, 60, -1",
+        "EXPONENTIAL, 60, 51",
+        "FIXED, 60, 25",
+        "UNKNOWN, 60, 0"
+    })
+    void shouldRejectInvalidRetryPolicyThroughRest(
+            String strategy,
+            int maximumDelay,
+            int jitter
+    ) throws Exception {
+
+        AppUser operator = createUser(
+                UserRole.OPERATOR
+        );
+
+        String name =
+                "Invalid Retry " + UUID.randomUUID();
+
+        create(
+                operator,
+                retryConfiguration(
+                        name,
+                        strategy,
+                        maximumDelay,
+                        jitter
+                )
+        ).andExpect(status().isBadRequest());
+
+        Long count = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM jobs
+                WHERE created_by = ?
+                  AND name = ?
+                """,
+                Long.class,
+                operator.getId(),
+                name
+        );
+
+        assertEquals(0L, count);
+    }
+
 }

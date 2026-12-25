@@ -5,6 +5,7 @@ import com.taskmesh.backend.event.LifecycleEventService;
 import com.taskmesh.common.domain.EventType;
 import java.time.Instant;
 import com.taskmesh.backend.entity.Job;
+import com.taskmesh.backend.execution.ExecutionRetryConfiguration;
 import com.taskmesh.backend.entity.AuditLog;
 
 import com.taskmesh.backend.repository.AppUserRepository;
@@ -478,10 +479,45 @@ public class JobService {
         }
     }
 
+    static ExecutionRetryConfiguration resolveRetryConfiguration(
+            Job job,
+            JobConfigRequest request
+    ) {
+
+        try {
+
+            return new ExecutionRetryConfiguration(
+
+                    request.retryStrategy() == null
+                            ? job.getRetryStrategy()
+                            : request.retryStrategy(),
+
+                    request.maxRetries(),
+
+                    request.retryDelaySeconds(),
+
+                    request.retryMaxDelaySeconds() == null
+                            ? job.getRetryMaxDelaySeconds()
+                            : request.retryMaxDelaySeconds(),
+
+                    request.retryJitterPercent() == null
+                            ? job.getRetryJitterPercent()
+                            : request.retryJitterPercent()
+            );
+
+        } catch (IllegalArgumentException | NullPointerException exception) {
+
+            throw JobApiException.invalidConfiguration();
+        }
+    }
+
     private static void applyConfiguration(
             Job job,
             JobConfigRequest request
     ) {
+
+        ExecutionRetryConfiguration retry =
+                resolveRetryConfiguration(job, request);
 
         job.setName(
                 request.name().trim()
@@ -509,7 +545,19 @@ public class JobService {
         );
 
         job.setRetryDelaySeconds(
-                request.retryDelaySeconds()
+                retry.initialDelaySeconds()
+        );
+
+        job.setRetryStrategy(
+                retry.strategy()
+        );
+
+        job.setRetryMaxDelaySeconds(
+                retry.maxDelaySeconds()
+        );
+
+        job.setRetryJitterPercent(
+                retry.jitterPercent()
         );
     }
 
@@ -526,6 +574,9 @@ public class JobService {
         state.put("timeoutSeconds", job.getTimeoutSeconds());
         state.put("maxRetries", job.getMaxRetries());
         state.put("retryDelaySeconds", job.getRetryDelaySeconds());
+        state.put("retryStrategy", job.getRetryStrategy().name());
+        state.put("retryMaxDelaySeconds", job.getRetryMaxDelaySeconds());
+        state.put("retryJitterPercent", job.getRetryJitterPercent());
         state.put("version", job.getVersion());
 
         return state;
@@ -609,7 +660,10 @@ public class JobService {
                 job.getRetryDelaySeconds(),
                 job.getCreatedAt(),
                 job.getUpdatedAt(),
-                job.getVersion()
+                job.getVersion(),
+                job.getRetryStrategy(),
+                job.getRetryMaxDelaySeconds(),
+                job.getRetryJitterPercent()
         );
     }
 }

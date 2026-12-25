@@ -154,6 +154,18 @@ public class DistributedExecutionClaimService {
         EligibleExecution eligible =
                 candidate.orElseThrow();
 
+        // Eligibility validation has already acquired
+        // the worker, parent job and execution locks.
+        // Reject foreign or unresolved ownership
+        // before reserving capacity or creating attempts.
+
+        if (!canClaimDistributed(
+                eligible.executionRowId()
+        )) {
+
+            return Optional.empty();
+        }
+
         var intentIdentity =
                 new DistributedAssignmentIntentAuthorizationService.Identity(
                         eligible.assignmentEventId(),
@@ -226,6 +238,10 @@ public class DistributedExecutionClaimService {
         Map<String, Object> previous =
                 snapshot(execution);
 
+        execution.setExecutionEngine(
+                ExecutionEngine.DISTRIBUTED
+        );
+
         execution.transitionTo(
                 ExecutionStatus.RUNNING
         );
@@ -290,6 +306,43 @@ public class DistributedExecutionClaimService {
                         execution.getVersion()
                 )
         );
+    }
+
+    private boolean canClaimDistributed(
+            long executionRowId
+    ) {
+
+        Boolean eligible = jdbc.queryForObject(
+                """
+                SELECT EXISTS (
+
+                    SELECT 1
+
+                    FROM job_executions e
+
+                    WHERE e.id = ?
+
+                      AND (
+
+                          e.execution_engine =
+                              'DISTRIBUTED'
+
+                          OR (
+
+                              e.execution_engine IS NULL
+
+                              AND e.attempt_count = 0
+                          )
+                      )
+                )
+                """,
+
+                Boolean.class,
+
+                executionRowId
+        );
+
+        return Boolean.TRUE.equals(eligible);
     }
 
     private void lockAndBindAssignment(

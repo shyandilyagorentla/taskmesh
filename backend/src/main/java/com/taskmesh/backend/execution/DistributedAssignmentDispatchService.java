@@ -92,6 +92,37 @@ public class DistributedAssignmentDispatchService {
 
         var eligible = validated.orElseThrow();
 
+        // Ownership is revalidated inside the
+        // existing dispatch transaction.
+        // Never dispatch local-owned executions
+        // or unresolved historical executions.
+
+        Boolean engineEligible = jdbc.queryForObject(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM job_executions e
+                    WHERE e.id = ?
+                      AND (
+                          e.execution_engine = 'DISTRIBUTED'
+                          OR (
+                              e.execution_engine IS NULL
+                              AND e.attempt_count = 0
+                          )
+                      )
+                )
+                """,
+
+                Boolean.class,
+
+                request.executionRowId()
+        );
+
+        if (!Boolean.TRUE.equals(engineEligible)) {
+
+            return Optional.empty();
+        }
+
         /*
          * Obtain database time after acquiring the
          * eligibility locks. Lock waiting must not

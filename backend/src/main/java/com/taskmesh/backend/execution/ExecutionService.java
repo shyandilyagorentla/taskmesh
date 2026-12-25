@@ -104,6 +104,18 @@ public class ExecutionService {
                 job.getRetryDelaySeconds()
         );
 
+        execution.setRetryStrategy(
+                job.getRetryStrategy()
+        );
+
+        execution.setRetryMaxDelaySeconds(
+                job.getRetryMaxDelaySeconds()
+        );
+
+        execution.setRetryJitterPercent(
+                job.getRetryJitterPercent()
+        );
+
         execution.setScheduledAt(now);
         execution.setAvailableAt(now);
         execution.setAttemptCount(0);
@@ -220,8 +232,18 @@ public class ExecutionService {
         }
 
         if (execution.getStatus() != ExecutionStatus.SCHEDULED
+
                 && execution.getStatus()
-                    != ExecutionStatus.QUEUED) {
+                    != ExecutionStatus.QUEUED
+
+                && execution.getStatus()
+                    != ExecutionStatus.FAILED
+
+                && execution.getStatus()
+                    != ExecutionStatus.TIMED_OUT
+
+                && execution.getStatus()
+                    != ExecutionStatus.RETRY_SCHEDULED) {
 
             throw ExecutionApiException.invalidTransition();
         }
@@ -235,7 +257,12 @@ public class ExecutionService {
         );
 
         execution.setCancellationRequestedAt(now);
+
         execution.setCompletedAt(now);
+
+        // A cancelled execution must never retain
+        // an active retry timestamp.
+        execution.setNextRetryAt(null);
 
         JobExecution saved =
                 executionRepository.saveAndFlush(execution);
@@ -372,6 +399,47 @@ public class ExecutionService {
         state.put("version", execution.getVersion());
 
         state.put(
+                "executionEngine",
+
+                execution.getExecutionEngine() == null
+
+                        ? null
+
+                        : execution.getExecutionEngine().name()
+        );
+
+        state.put(
+                "availableAt",
+
+                execution.getAvailableAt() == null
+
+                        ? null
+
+                        : execution.getAvailableAt().toString()
+        );
+
+        state.put(
+                "nextRetryAt",
+
+                execution.getNextRetryAt() == null
+
+                        ? null
+
+                        : execution.getNextRetryAt().toString()
+        );
+
+        state.put(
+                "cancellationRequestedAt",
+
+                execution.getCancellationRequestedAt() == null
+
+                        ? null
+
+                        : execution.getCancellationRequestedAt()
+                                   .toString()
+        );
+
+        state.put(
                 "scheduledAt",
                 execution.getScheduledAt().toString()
         );
@@ -455,7 +523,10 @@ public class ExecutionService {
                 execution.getCancellationRequestedAt(),
                 execution.getCreatedAt(),
                 execution.getUpdatedAt(),
-                execution.getVersion()
+                execution.getVersion(),
+                execution.getRetryStrategy(),
+                execution.getRetryMaxDelaySeconds(),
+                execution.getRetryJitterPercent()
         );
     }
 }

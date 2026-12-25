@@ -385,4 +385,198 @@ class LocalExecutionProcessorIntegrationTest
                 continued.getTotalRuns()
         );
     }
+
+
+    @Test
+    void shouldAutomaticallyRetryUntilBudgetIsExhausted() {
+
+        JobExecution execution = createExecution(
+                JobStatus.ACTIVE,
+                JobType.SIMULATION,
+                Map.of(
+                        "durationMs", 0,
+                        "failureMode", "TRANSIENT"
+                ),
+                30,
+                1
+        );
+
+        // Long delay ensures that a normal polling
+        // tick cannot accidentally execute the retry.
+        execution.setRetryDelaySeconds(3600);
+
+        executionRepository.saveAndFlush(
+                execution
+        );
+
+        // Attempt 1 fails through the real handler.
+        process();
+
+        var failed = reload(execution);
+
+        assertEquals(
+                ExecutionStatus.FAILED,
+                failed.getStatus()
+        );
+
+        assertEquals(
+                ExecutionEngine.LOCAL,
+                failed.getExecutionEngine()
+        );
+
+        assertEquals(
+                1,
+                failed.getAttemptCount()
+        );
+
+        assertNull(
+                failed.getNextRetryAt()
+        );
+
+        // The next polling tick schedules the retry.
+        assertEquals(
+                LocalExecutionProcessor.Result.IDLE,
+                processor.processNext(25)
+        );
+
+        var scheduled = reload(execution);
+
+        assertEquals(
+                ExecutionStatus.RETRY_SCHEDULED,
+                scheduled.getStatus()
+        );
+
+        assertNotNull(
+                scheduled.getNextRetryAt()
+        );
+
+        assertEquals(
+                scheduled.getNextRetryAt(),
+                scheduled.getAvailableAt()
+        );
+
+        assertEquals(
+                1,
+                scheduled.getAttemptCount()
+        );
+
+        // An additional tick must not reschedule
+        // or execute the retry prematurely.
+        assertEquals(
+                LocalExecutionProcessor.Result.IDLE,
+                processor.processNext(25)
+        );
+
+        var unchanged = reload(execution);
+
+        assertEquals(
+                scheduled.getVersion(),
+                unchanged.getVersion()
+        );
+
+        assertEquals(
+                scheduled.getNextRetryAt(),
+                unchanged.getNextRetryAt()
+        );
+
+        // Controlled test fixture: make the persisted
+        // retry due without sleeping.
+        assertEquals(
+                1,
+                jdbcTemplate.update(
+                        """
+                        UPDATE job_executions
+
+                        SET next_retry_at = started_at,
+
+                            available_at = started_at,
+
+                            version = version + 1
+
+                        WHERE id = ?
+
+                          AND status = 'RETRY_SCHEDULED'
+                        """,
+
+                        execution.getId()
+                )
+        );
+
+        // The processor discovers and requeues the
+        // retry, claims attempt 2 and runs the handler.
+        process();
+
+        var exhausted = reload(execution);
+
+        assertEquals(
+                ExecutionStatus.DEAD_LETTER,
+                exhausted.getStatus()
+        );
+
+        assertEquals(
+                2,
+                exhausted.getAttemptCount()
+        );
+
+        assertNotNull(
+                exhausted.getCompletedAt()
+        );
+
+        assertNull(
+                exhausted.getNextRetryAt()
+        );
+
+        assertEquals(
+                LocalExecutionProcessor.Result.IDLE,
+                processor.processNext(25)
+        );
+
+        assertEquals(
+                2,
+                reload(execution).getAttemptCount()
+        );
+
+        Map<String, Long> expectedEvents = Map.of(
+
+                "EXECUTION_QUEUED", 2L,
+
+                "EXECUTION_STARTED", 2L,
+
+                "EXECUTION_FAILED", 1L,
+
+                "EXECUTION_RETRY_SCHEDULED", 1L,
+
+                "EXECUTION_DEAD_LETTERED", 1L
+        );
+
+        for (var event : expectedEvents.entrySet()) {
+
+            Long count = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*)
+
+                    FROM outbox_events
+
+                    WHERE aggregate_type = 'EXECUTION'
+
+                      AND aggregate_id = ?
+
+                      AND event_type = ?
+                    """,
+
+                    Long.class,
+
+                    execution.getExecutionId().toString(),
+
+                    event.getKey()
+            );
+
+            assertEquals(
+                    event.getValue(),
+                    count,
+                    event.getKey()
+            );
+        }
+    }
+
 }

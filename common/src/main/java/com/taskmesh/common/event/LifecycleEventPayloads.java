@@ -17,7 +17,8 @@ public final class LifecycleEventPayloads {
     public sealed interface Payload permits
             JobLifecycle,
             ScheduleLifecycle,
-            ExecutionLifecycle {
+            ExecutionLifecycle,
+            DeadLetterReplayLifecycle {
 
         Map<String, Object> toPayload();
     }
@@ -264,6 +265,109 @@ public final class LifecycleEventPayloads {
 
             return JsonValueSnapshot.copyObject(
                     payload
+            );
+        }
+    }
+
+
+    /**
+     * Records creation of a replacement execution
+     * without changing the original terminal state.
+     */
+    public record DeadLetterReplayLifecycle(
+
+            UUID executionId,
+
+            UUID replayExecutionId,
+
+            long jobId,
+
+            UUID replayRequestId,
+
+            long replayRequestedBy,
+
+            Instant deadLetteredAt,
+
+            Instant replayedAt,
+
+            long deadLetterVersion
+
+    ) implements Payload {
+
+        public DeadLetterReplayLifecycle {
+
+            UUID nil = new UUID(0L, 0L);
+
+            Objects.requireNonNull(executionId);
+            Objects.requireNonNull(replayExecutionId);
+            Objects.requireNonNull(replayRequestId);
+            Objects.requireNonNull(deadLetteredAt);
+            Objects.requireNonNull(replayedAt);
+
+            if (nil.equals(executionId)
+                    || nil.equals(replayExecutionId)
+                    || nil.equals(replayRequestId)) {
+
+                throw new IllegalArgumentException(
+                        "Replay identities cannot be nil"
+                );
+            }
+
+            if (executionId.equals(replayExecutionId)) {
+
+                throw new IllegalArgumentException(
+                        "An execution cannot replay itself"
+                );
+            }
+
+            requirePositive(jobId, "jobId");
+
+            requirePositive(
+                    replayRequestedBy,
+                    "replayRequestedBy"
+            );
+
+            requirePositive(
+                    deadLetterVersion,
+                    "deadLetterVersion"
+            );
+
+            if (replayedAt.isBefore(deadLetteredAt)) {
+
+                throw new IllegalArgumentException(
+                        "Replay precedes terminal failure"
+                );
+            }
+        }
+
+        @Override
+        public Map<String, Object> toPayload() {
+
+            return Map.of(
+
+                    "executionId",
+                    executionId.toString(),
+
+                    "replayExecutionId",
+                    replayExecutionId.toString(),
+
+                    "jobId",
+                    jobId,
+
+                    "replayRequestId",
+                    replayRequestId.toString(),
+
+                    "replayRequestedBy",
+                    replayRequestedBy,
+
+                    "deadLetteredAt",
+                    deadLetteredAt.toString(),
+
+                    "replayedAt",
+                    replayedAt.toString(),
+
+                    "deadLetterVersion",
+                    deadLetterVersion
             );
         }
     }

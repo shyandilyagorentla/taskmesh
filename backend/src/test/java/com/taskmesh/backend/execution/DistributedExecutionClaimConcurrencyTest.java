@@ -92,6 +92,14 @@ class DistributedExecutionClaimConcurrencyTest {
     private DistributedExecutionClaimService claims;
 
     @Autowired
+    private DistributedExecutionDiscoveryService
+            ownershipDiscovery;
+
+    @Autowired
+    private ExecutionLifecycleService
+            localLifecycle;
+
+    @Autowired
     private DistributedAssignmentDispatchService dispatcher;
 
     @Autowired
@@ -801,7 +809,8 @@ class DistributedExecutionClaimConcurrencyTest {
         jdbc.update(
                 """
                 UPDATE job_executions
-                SET attempt_count = 1
+                SET attempt_count = 1,
+                    execution_engine = 'DISTRIBUTED'
                 WHERE id = ?
                 """,
                 execution.id()
@@ -4484,4 +4493,398 @@ class DistributedExecutionClaimConcurrencyTest {
                 execution.executionId().toString()
         );
     }
+
+
+    private String executionEngine(
+            ExecutionFixture execution
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT execution_engine
+
+                FROM job_executions
+
+                WHERE id = ?
+                """,
+
+                String.class,
+
+                execution.id()
+        );
+    }
+
+    private DistributedDispatchEligibilityService.DispatchRequest
+    ownershipDispatchRequest(
+            WorkerFixture worker,
+            ExecutionFixture execution
+    ) {
+
+        Long version = jdbc.queryForObject(
+                """
+                SELECT version
+
+                FROM job_executions
+
+                WHERE id = ?
+                """,
+
+                Long.class,
+
+                execution.id()
+        );
+
+        return new DistributedDispatchEligibilityService
+                .DispatchRequest(
+                        execution.id(),
+                        execution.executionId(),
+                        jobId,
+                        JobType.SIMULATION,
+                        version,
+                        worker.workerId(),
+                        worker.instanceId()
+                );
+    }
+
+    @Test
+    void shouldDiscoverOnlyDistributedEligibleOwnership() {
+
+        var unassigned = createExecution();
+
+        var local = createExecution();
+
+        var distributed = createExecution();
+
+        var unresolved = createExecution();
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET execution_engine = 'LOCAL',
+                            attempt_count = 1
+
+                        WHERE id = ?
+                        """,
+                        local.id()
+                )
+        );
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET execution_engine = 'DISTRIBUTED'
+
+                        WHERE id = ?
+                        """,
+                        distributed.id()
+                )
+        );
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET attempt_count = 1
+
+                        WHERE id = ?
+                        """,
+                        unresolved.id()
+                )
+        );
+
+        var candidates = ownershipDiscovery
+                .discover(100, null)
+                .candidates()
+                .stream()
+                .map(candidate -> candidate.executionId())
+                .toList();
+
+        assertTrue(
+                candidates.contains(
+                        unassigned.executionId()
+                )
+        );
+
+        assertTrue(
+                candidates.contains(
+                        distributed.executionId()
+                )
+        );
+
+        assertFalse(
+                candidates.contains(
+                        local.executionId()
+                )
+        );
+
+        assertFalse(
+                candidates.contains(
+                        unresolved.executionId()
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectDispatchForLocalOwnedExecution() {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+
+                        SET execution_engine = 'LOCAL',
+                            attempt_count = 1
+
+                        WHERE id = ?
+                        """,
+                        execution.id()
+                )
+        );
+
+        assertTrue(
+                dispatcher.dispatch(
+                        ownershipDispatchRequest(
+                                worker,
+                                execution
+                        )
+                ).isEmpty()
+        );
+
+        assertEquals(
+                "LOCAL",
+                executionEngine(execution)
+        );
+
+        assertEquals(
+                0,
+                activeJobs(worker)
+        );
+
+        assertEquals(
+                0L,
+                jdbc.queryForObject(
+                        """
+                        SELECT COUNT(*)
+
+                        FROM execution_assignment_intents
+
+                        WHERE execution_row_id = ?
+                        """,
+                        Long.class,
+                        execution.id()
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectLocalClaimWhileDistributedIntentIsOpen() {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = createAssignment(
+                worker,
+                execution
+        );
+
+        assertNull(
+                executionEngine(execution)
+        );
+
+        assertTrue(
+                localLifecycle.claim(
+                        jobId,
+                        execution.id(),
+                        java.time.Instant.now()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                claims.claim(request)
+                        .isPresent()
+        );
+
+        assertEquals(
+                "DISTRIBUTED",
+                executionEngine(execution)
+        );
+
+        assertOwner(
+                worker,
+                execution,
+                request
+        );
+
+        assertEquals(
+                1,
+                activeJobs(worker)
+        );
+    }
+
+    @Test
+    void shouldIsolateConcurrentLocalClaimAndDistributedDispatch()
+            throws Exception {
+
+        var worker = createWorker();
+
+        var execution = createExecution();
+
+        var request = ownershipDispatchRequest(
+                worker,
+                execution
+        );
+
+        var ready =
+                new java.util.concurrent.CountDownLatch(2);
+
+        var start =
+                new java.util.concurrent.CountDownLatch(1);
+
+        var pool = java.util.concurrent.Executors
+                .newFixedThreadPool(2);
+
+        try {
+
+            var local = pool.submit(() -> {
+
+                ready.countDown();
+
+                assertTrue(
+                        start.await(
+                                10,
+                                java.util.concurrent.TimeUnit.SECONDS
+                        )
+                );
+
+                return localLifecycle.claim(
+                        jobId,
+                        execution.id(),
+                        java.time.Instant.now()
+                ).isPresent();
+            });
+
+            var distributed = pool.submit(() -> {
+
+                ready.countDown();
+
+                assertTrue(
+                        start.await(
+                                10,
+                                java.util.concurrent.TimeUnit.SECONDS
+                        )
+                );
+
+                return dispatcher.dispatch(
+                        request
+                ).isPresent();
+            });
+
+            assertTrue(
+                    ready.await(
+                            10,
+                            java.util.concurrent.TimeUnit.SECONDS
+                    )
+            );
+
+            start.countDown();
+
+            boolean localAccepted = local.get(
+                    30,
+                    java.util.concurrent.TimeUnit.SECONDS
+            );
+
+            boolean dispatchAccepted = distributed.get(
+                    30,
+                    java.util.concurrent.TimeUnit.SECONDS
+            );
+
+            // Exactly one operation may succeed.
+            assertNotEquals(
+                    localAccepted,
+                    dispatchAccepted
+            );
+
+            Long openIntents = jdbc.queryForObject(
+                    """
+                    SELECT COUNT(*)
+
+                    FROM execution_assignment_intents
+
+                    WHERE execution_row_id = ?
+
+                      AND status = 'OPEN'
+                    """,
+                    Long.class,
+                    execution.id()
+            );
+
+            if (localAccepted) {
+
+                assertEquals(
+                        "LOCAL",
+                        executionEngine(execution)
+                );
+
+                assertEquals(
+                        0L,
+                        openIntents
+                );
+
+            } else {
+
+                // Dispatch does not itself establish
+                // execution ownership.
+                assertNull(
+                        executionEngine(execution)
+                );
+
+                assertEquals(
+                        1L,
+                        openIntents
+                );
+
+                assertTrue(
+                        localLifecycle.claim(
+                                jobId,
+                                execution.id(),
+                                java.time.Instant.now()
+                        ).isEmpty()
+                );
+            }
+
+            // Dispatch alone must not reserve capacity.
+            assertEquals(
+                    0,
+                    activeJobs(worker)
+            );
+
+        } finally {
+
+            start.countDown();
+
+            pool.shutdownNow();
+
+            assertTrue(
+                    pool.awaitTermination(
+                            30,
+                            java.util.concurrent.TimeUnit.SECONDS
+                    )
+            );
+        }
+    }
+
 }

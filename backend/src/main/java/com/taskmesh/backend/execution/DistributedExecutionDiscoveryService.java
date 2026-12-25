@@ -151,6 +151,14 @@ public class DistributedExecutionDiscoveryService {
                 WHERE e.status = 'QUEUED'
                   AND j.status = 'ACTIVE'
 
+                  AND (
+                      e.execution_engine = 'DISTRIBUTED'
+                      OR (
+                          e.execution_engine IS NULL
+                          AND e.attempt_count = 0
+                      )
+                  )
+
                   AND e.available_at
                       <= statement_timestamp()
 

@@ -558,7 +558,8 @@ class DistributedExecutionDiscoveryServiceTest {
                 """
                 UPDATE job_executions
                 SET version = 7,
-                    attempt_count = 2
+                    attempt_count = 2,
+                    execution_engine = 'DISTRIBUTED'
                 WHERE id = ?
                 """,
                 execution
@@ -792,6 +793,7 @@ class DistributedExecutionDiscoveryServiceTest {
                     max_retries,
                     retry_delay_seconds,
                     attempt_count,
+                    execution_engine,
                     scheduled_at,
                     available_at,
                     queued_at
@@ -805,6 +807,7 @@ class DistributedExecutionDiscoveryServiceTest {
                     300,
                     3,
                     10,
+                    ?,
                     ?,
                     ?, ?, ?
                 )
@@ -820,6 +823,10 @@ class DistributedExecutionDiscoveryServiceTest {
                 priority.name(),
 
                 attemptCount,
+
+                attemptCount > 0
+                        ? ExecutionEngine.DISTRIBUTED.name()
+                        : null,
 
                 availableAt.minusSeconds(60),
 

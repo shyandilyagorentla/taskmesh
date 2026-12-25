@@ -233,6 +233,23 @@ public class SecurityConfig {
                                         "ADMIN", "OPERATOR"
                                 )
 
+                                .requestMatchers(
+                                        HttpMethod.GET,
+                                        "/api/dead-letters",
+                                        "/api/dead-letters/*"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR", "VIEWER"
+                                )
+
+                                .requestMatchers(
+                                        HttpMethod.POST,
+                                        "/api/dead-letters/*/replay"
+                                )
+                                .hasAnyRole(
+                                        "ADMIN", "OPERATOR"
+                                )
+
                                 .anyRequest()
                                 .denyAll()
                 );
