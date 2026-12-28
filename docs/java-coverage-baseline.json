@@ -1,0 +1,84 @@
+{
+  "referenceCommit": "64e97080f1f2f2d96dac3d1cf04090658c09a04f",
+  "jacocoVersion": "0.8.13",
+  "modules": {
+    "common": {
+      "INSTRUCTION": {
+        "covered": 7794,
+        "total": 8324
+      },
+      "BRANCH": {
+        "covered": 761,
+        "total": 891
+      },
+      "LINE": {
+        "covered": 1833,
+        "total": 1957
+      },
+      "COMPLEXITY": {
+        "covered": 609,
+        "total": 738
+      },
+      "METHOD": {
+        "covered": 264,
+        "total": 274
+      },
+      "CLASS": {
+        "covered": 63,
+        "total": 71
+      }
+    },
+    "backend": {
+      "INSTRUCTION": {
+        "covered": 47466,
+        "total": 50560
+      },
+      "BRANCH": {
+        "covered": 3759,
+        "total": 4824
+      },
+      "LINE": {
+        "covered": 12408,
+        "total": 13271
+      },
+      "COMPLEXITY": {
+        "covered": 3287,
+        "total": 4365
+      },
+      "METHOD": {
+        "covered": 1856,
+        "total": 1926
+      },
+      "CLASS": {
+        "covered": 432,
+        "total": 434
+      }
+    },
+    "worker": {
+      "INSTRUCTION": {
+        "covered": 9928,
+        "total": 10703
+      },
+      "BRANCH": {
+        "covered": 1046,
+        "total": 1379
+      },
+      "LINE": {
+        "covered": 2834,
+        "total": 3096
+      },
+      "COMPLEXITY": {
+        "covered": 756,
+        "total": 1093
+      },
+      "METHOD": {
+        "covered": 386,
+        "total": 402
+      },
+      "CLASS": {
+        "covered": 78,
+        "total": 78
+      }
+    }
+  }
+}

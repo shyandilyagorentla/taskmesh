@@ -885,4 +885,129 @@ class WorkerDrainIntegrationTest {
                     )
         ).andExpect(status().isBadRequest());
     }
+
+    @Test
+    void shouldReturnEmptyInventoryForNonMatchingStatus()
+            throws Exception {
+
+        String before = workerSnapshot();
+
+        mvc.perform(
+                get("/api/admin/workers")
+                        .param("workerId", workerId)
+                        .param("status", "OFFLINE")
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(admin)
+                        )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(0))
+                .andExpect(jsonPath("$.hasNext").value(false));
+
+        assertUnchanged(before);
+    }
+
+    @Test
+    void shouldApplyWorkerInventoryOffsetWithoutMutatingWorker()
+            throws Exception {
+
+        String before = workerSnapshot();
+
+        mvc.perform(
+                get("/api/admin/workers")
+                        .param("workerId", workerId)
+                        .param("page", "1")
+                        .param("size", "1")
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(admin)
+                        )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(0))
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.hasNext").value(false))
+                .andExpect(jsonPath("$.hasPrevious").value(true));
+
+        assertUnchanged(before);
+    }
+
+    @Test
+    void shouldReportOverdueHeartbeatWithoutChangingDurableStatus()
+            throws Exception {
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE workers
+                        SET registered_at =
+                                statement_timestamp() - interval '2 minutes',
+                            last_heartbeat_at =
+                                statement_timestamp() - interval '1 minute'
+                        WHERE id = ?
+                        """,
+                        workerRowId
+                )
+        );
+
+        entityManager.clear();
+
+        String before = workerSnapshot();
+
+        mvc.perform(
+                get("/api/admin/workers")
+                        .param("workerId", workerId)
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(admin)
+                        )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(1))
+                .andExpect(jsonPath("$.content[0].status").value("ONLINE"))
+                .andExpect(
+                        jsonPath("$.content[0].heartbeatOverdue")
+                                .value(true)
+                );
+
+        assertUnchanged(before);
+    }
+
+    @Test
+    void shouldNotCreateWorkerDetailAuditDuringInventoryReads()
+            throws Exception {
+
+        String sql = """
+                SELECT COUNT(*)
+                FROM audit_logs
+                WHERE resource_type = 'WORKER'
+                  AND resource_id = ?
+                  AND action = 'WORKER_DETAILS_ACCESSED'
+                """;
+
+        Long before = jdbc.queryForObject(
+                sql, Long.class, Long.toString(workerRowId)
+        );
+
+        for (int index = 0; index < 3; index++) {
+            mvc.perform(
+                    get("/api/admin/workers")
+                            .param("workerId", workerId)
+                            .header(
+                                    "Authorization",
+                                    "Bearer " + token(admin)
+                            )
+            ).andExpect(status().isOk());
+        }
+
+        entityManager.flush();
+
+        Long after = jdbc.queryForObject(
+                sql, Long.class, Long.toString(workerRowId)
+        );
+
+        assertEquals(before, after);
+    }
 }

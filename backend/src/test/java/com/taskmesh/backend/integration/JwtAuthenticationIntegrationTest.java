@@ -420,4 +420,76 @@ class JwtAuthenticationIntegrationTest {
                         )
         ).andExpect(status().isUnauthorized());
     }
+
+    private String encodeBoundaryClaims(
+            String tokenType,
+            boolean includeNotBefore,
+            Instant issuedAt
+    ) {
+        Instant now = Instant.now();
+
+        var claims = JwtClaimsSet.builder()
+                .issuer(JwtConfig.ISSUER)
+                .subject("1")
+                .audience(List.of(JwtConfig.AUDIENCE))
+                .issuedAt(issuedAt)
+                .expiresAt(now.plusSeconds(600))
+                .id(UUID.randomUUID().toString())
+                .claim("token_type", tokenType);
+
+        if (includeNotBefore) {
+            claims.notBefore(now.minusSeconds(30));
+        }
+
+        return jwtEncoder.encode(
+                JwtEncoderParameters.from(
+                        JwsHeader.with(MacAlgorithm.HS256)
+                                .type("JWT")
+                                .build(),
+                        claims.build()
+                )
+        ).getTokenValue();
+    }
+
+    @Test
+    void shouldRejectSignedTokenWithoutNotBeforeClaim() {
+        String token = encodeBoundaryClaims(
+                "access",
+                false,
+                Instant.now().minusSeconds(60)
+        );
+
+        assertThrows(
+                JwtException.class,
+                () -> jwtDecoder.decode(token)
+        );
+    }
+
+    @Test
+    void shouldRejectSignedTokenWithIncorrectPurpose() {
+        String token = encodeBoundaryClaims(
+                "refresh",
+                true,
+                Instant.now().minusSeconds(60)
+        );
+
+        assertThrows(
+                JwtException.class,
+                () -> jwtDecoder.decode(token)
+        );
+    }
+
+    @Test
+    void shouldRejectFutureIssuedAtDespiteValidNotBefore() {
+        String token = encodeBoundaryClaims(
+                "access",
+                true,
+                Instant.now().plusSeconds(120)
+        );
+
+        assertThrows(
+                JwtException.class,
+                () -> jwtDecoder.decode(token)
+        );
+    }
 }

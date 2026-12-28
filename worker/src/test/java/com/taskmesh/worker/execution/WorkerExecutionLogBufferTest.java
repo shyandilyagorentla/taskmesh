@@ -839,4 +839,107 @@ class WorkerExecutionLogBufferTest {
             Thread.interrupted();
         }
     }
+
+    @Test
+    void shouldTreatNullDiagnosticDeliveryAsRetryable() {
+        var buffer = new WorkerExecutionLogBuffer(1);
+
+        var grant = grant(42);
+
+        assertTrue(buffer.offer(grant, success(grant)));
+
+        var receipt = buffer.peek().orElseThrow().receipt();
+
+        var processor = new WorkerExecutionLogRetryProcessor(
+                buffer,
+                ignored -> null,
+                2
+        );
+
+        assertEquals(
+                WorkerExecutionLogRetryProcessor.TickResult.RETAINED,
+                processor.tick()
+        );
+
+        assertEquals(
+                receipt,
+                buffer.peek().orElseThrow().receipt()
+        );
+
+        assertEquals(
+                WorkerExecutionLogRetryProcessor.TickResult.DISCARDED,
+                processor.tick()
+        );
+
+        assertTrue(buffer.snapshot().empty());
+        assertEquals(1L, buffer.snapshot().droppedBatches());
+    }
+
+    @Test
+    void shouldAvoidTransportCallWhenAlreadyInterrupted() {
+        var buffer = new WorkerExecutionLogBuffer(1);
+
+        var grant = grant(42);
+
+        assertTrue(buffer.offer(grant, success(grant)));
+
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+
+        var processor = new WorkerExecutionLogRetryProcessor(
+                buffer,
+                receipt -> {
+                    calls.incrementAndGet();
+
+                    return WorkerExecutionLogHttpClient.Delivery
+                            .ACKNOWLEDGED;
+                },
+                1
+        );
+
+        Thread.currentThread().interrupt();
+
+        try {
+            assertEquals(
+                    WorkerExecutionLogRetryProcessor.TickResult.RETAINED,
+                    processor.tick()
+            );
+
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(0, calls.get());
+            assertEquals(1, buffer.snapshot().pendingBatches());
+
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertEquals(
+                WorkerExecutionLogRetryProcessor.TickResult.ACKNOWLEDGED,
+                processor.tick()
+        );
+
+        assertEquals(1, calls.get());
+        assertTrue(buffer.snapshot().empty());
+    }
+
+    @Test
+    void shouldAvoidDiagnosticDeliveryWhenBufferIsEmpty() {
+        var buffer = new WorkerExecutionLogBuffer(1);
+
+        var processor = new WorkerExecutionLogRetryProcessor(
+                buffer,
+                receipt -> {
+                    fail("Empty buffer must not invoke transport");
+
+                    return WorkerExecutionLogHttpClient.Delivery.RETRY;
+                },
+                1
+        );
+
+        assertEquals(
+                WorkerExecutionLogRetryProcessor.TickResult.IDLE,
+                processor.tick()
+        );
+
+        assertEquals(0L, buffer.snapshot().droppedBatches());
+    }
 }
