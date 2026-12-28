@@ -30,6 +30,16 @@ import java.util.UUID;
 @Service
 public class ExecutionLogService {
 
+    private com.taskmesh.backend.realtime.RealtimeSignals realtimeSignals;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRealtimeSignals(
+            com.taskmesh.backend.realtime.RealtimeSignals signals
+    ) {
+        this.realtimeSignals = signals;
+    }
+
+
     public static final int MAX_SOURCE_LENGTH = 100;
 
     public static final int MAX_MESSAGE_LENGTH = 8000;
@@ -225,6 +235,13 @@ public class ExecutionLogService {
         );
 
         if (!inserted.isEmpty()) {
+
+            if (realtimeSignals != null) {
+                realtimeSignals.afterCommit(
+                        com.taskmesh.backend.realtime.RealtimeSignals
+                                .Change.LOGS
+                );
+            }
 
             return new AppendResult(
                     inserted.getFirst(),

@@ -21,6 +21,16 @@ import java.util.UUID;
 )
 public class WorkerHeartbeatService {
 
+    private com.taskmesh.backend.realtime.RealtimeSignals realtimeSignals;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRealtimeSignals(
+            com.taskmesh.backend.realtime.RealtimeSignals signals
+    ) {
+        this.realtimeSignals = signals;
+    }
+
+
     static final String LOCK_WORKER_SQL = """
             SELECT
                 instance_id,
@@ -172,6 +182,13 @@ public class WorkerHeartbeatService {
                     authenticatedWorkerId,
                     snapshot.workerInstanceId()
             );
+
+            if (realtimeSignals != null) {
+                realtimeSignals.afterCommit(
+                        com.taskmesh.backend.realtime.RealtimeSignals
+                                .Change.WORKERS
+                );
+            }
         }
 
         return result;

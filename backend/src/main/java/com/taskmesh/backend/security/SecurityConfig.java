@@ -128,6 +128,7 @@ public class SecurityConfig {
 
                                 .requestMatchers(
                                         HttpMethod.GET,
+                                        "/ws/operations",
                                         "/actuator/health",
                                         "/actuator/health/**",
                                         "/api/system/info",

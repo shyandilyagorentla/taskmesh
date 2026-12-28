@@ -28,6 +28,16 @@ import java.util.UUID;
 @Transactional(propagation = Propagation.MANDATORY)
 public class OutboxEventWriter {
 
+    private com.taskmesh.backend.realtime.RealtimeSignals realtimeSignals;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRealtimeSignals(
+            com.taskmesh.backend.realtime.RealtimeSignals signals
+    ) {
+        this.realtimeSignals = signals;
+    }
+
+
     private static final String PRODUCER =
             "taskmesh-backend";
 
@@ -243,6 +253,18 @@ public class OutboxEventWriter {
                 envelope.eventType(),
                 payload
         );
+
+        if (realtimeSignals != null) {
+
+            realtimeSignals.afterCommit(
+                    payload instanceof
+                            LifecycleEventPayloads.ExecutionLifecycle
+                            ? com.taskmesh.backend.realtime.RealtimeSignals
+                                    .Change.EXECUTION
+                            : com.taskmesh.backend.realtime.RealtimeSignals
+                                    .Change.CONTROL_PLANE
+            );
+        }
 
         return envelope;
     }
