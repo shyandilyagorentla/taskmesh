@@ -31,6 +31,14 @@ public class DistributedExecutionFencingService {
 
     private final JdbcTemplate jdbc;
 
+    private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+            com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+        this.runtimeMetrics = metrics;
+    }
+
     public DistributedExecutionFencingService(
             JdbcTemplate jdbc
     ) {
@@ -49,6 +57,13 @@ public class DistributedExecutionFencingService {
     public long nextToken(
             long executionRowId
     ) {
+        return runtimeMetrics.observe(
+                com.taskmesh.backend.observability.RuntimeMetrics.Operation.FENCING_CALCULATION,
+                () -> calculateNextToken(executionRowId),
+                value -> com.taskmesh.backend.observability.RuntimeMetrics.Outcome.SUCCESS);
+    }
+
+    private long calculateNextToken(long executionRowId) {
 
         if (executionRowId <= 0) {
 

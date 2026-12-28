@@ -11,6 +11,8 @@ import com.taskmesh.common.event.EventEnvelope;
 import com.taskmesh.common.event.EventJsonCodec;
 import com.taskmesh.common.event.LifecycleEventPayloads;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -35,6 +37,9 @@ public class OutboxEventWriter {
 
     private final JdbcTemplate jdbcTemplate;
 
+    private ExecutionLifecycleMetrics lifecycleMetrics =
+            ExecutionLifecycleMetrics.disabled();
+
     private final EventJsonCodec codec =
             new EventJsonCodec();
 
@@ -45,6 +50,13 @@ public class OutboxEventWriter {
 
         this.repository = repository;
         this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Autowired(required = false)
+    void configureMetrics(MeterRegistry registry) {
+
+        this.lifecycleMetrics =
+                new ExecutionLifecycleMetrics(registry);
     }
 
     public EventEnvelope append(
@@ -226,6 +238,11 @@ public class OutboxEventWriter {
         );
 
         repository.saveAndFlush(stored);
+
+        lifecycleMetrics.recordAfterCommit(
+                envelope.eventType(),
+                payload
+        );
 
         return envelope;
     }

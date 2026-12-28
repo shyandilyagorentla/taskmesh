@@ -1,3 +1,4 @@
+import AnalyticsPanel from './AnalyticsPanel'
 import { useCallback, useEffect, useState } from 'react'
 
 import {
@@ -407,6 +408,7 @@ export default function SystemDashboard() {
           TaskMesh · Distributed Job Scheduling and
           Fault Tolerance Platform
         </footer>
+        <AnalyticsPanel />
       </main>
     </div>
   )

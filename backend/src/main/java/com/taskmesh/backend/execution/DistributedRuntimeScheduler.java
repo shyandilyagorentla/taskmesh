@@ -1,5 +1,8 @@
 package com.taskmesh.backend.execution;
 
+import static com.taskmesh.backend.observability.RuntimeMetrics.Operation.*;
+import static com.taskmesh.backend.observability.RuntimeMetrics.Outcome.*;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -190,6 +193,14 @@ public final class DistributedRuntimeScheduler {
     private final DistributedAssignmentDispatchCoordinator
             dispatch;
 
+    private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+            com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+        this.runtimeMetrics = metrics;
+    }
+
     public DistributedRuntimeScheduler(
 
             DistributedAssignmentRecoveryCoordinator assignments,
@@ -281,6 +292,11 @@ public final class DistributedRuntimeScheduler {
     }
 
     public CycleResult runOnce() {
+        return runtimeMetrics.observe(DISTRIBUTED_CYCLE, this::runCycle,
+                result -> result.skippedOverlap() ? SKIPPED : result.degraded() ? DEGRADED : SUCCESS);
+    }
+
+    private CycleResult runCycle() {
 
         if (TransactionSynchronizationManager
                 .isActualTransactionActive()) {
@@ -423,7 +439,12 @@ public final class DistributedRuntimeScheduler {
 
         try {
 
-            return Objects.requireNonNull(operation.get());
+            var metricOperation = com.taskmesh.backend.observability.RuntimeMetrics.Operation.valueOf(stage.name());
+            var result = runtimeMetrics.observe(metricOperation,
+                    () -> Objects.requireNonNull(operation.get()),
+                    value -> value.failure().isPresent() ? FAILED : value.degraded() ? DEGRADED : SUCCESS);
+            runtimeMetrics.mutations(metricOperation, result.mutations());
+            return result;
 
         } catch (RuntimeException exception) {
 

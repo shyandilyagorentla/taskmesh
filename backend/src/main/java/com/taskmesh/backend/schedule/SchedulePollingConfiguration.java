@@ -1,5 +1,8 @@
 package com.taskmesh.backend.schedule;
 
+import static com.taskmesh.backend.observability.RuntimeMetrics.Operation.*;
+import static com.taskmesh.backend.observability.RuntimeMetrics.Outcome.*;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +51,14 @@ public class SchedulePollingConfiguration {
         private final DueSchedulePollingService duePolling;
         private final int batchSize;
 
+        private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+                com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+        @org.springframework.beans.factory.annotation.Autowired(required = false)
+        void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+            this.runtimeMetrics = metrics;
+        }
+
         public PollingTask(
                 FixedDelayPollingService completionPolling,
                 DueSchedulePollingService duePolling,
@@ -81,7 +92,9 @@ public class SchedulePollingConfiguration {
 
             try {
 
-                var completion = completionPolling.poll(batchSize);
+                var completion = runtimeMetrics.observe(SCHEDULE_COMPLETION,
+                        () -> completionPolling.poll(batchSize), value -> value.failed() > 0 ? DEGRADED : SUCCESS);
+                runtimeMetrics.mutations(SCHEDULE_COMPLETION, (long) completion.continued() + completion.completed());
 
                 if (completion.continued() > 0
                         || completion.completed() > 0
@@ -106,10 +119,9 @@ public class SchedulePollingConfiguration {
 
             try {
 
-                var due = duePolling.poll(
-                        Instant.now(),
-                        batchSize
-                );
+                var due = runtimeMetrics.observe(SCHEDULE_DUE,
+                        () -> duePolling.poll(Instant.now(), batchSize), value -> value.failed() > 0 ? DEGRADED : SUCCESS);
+                runtimeMetrics.mutations(SCHEDULE_DUE, due.created());
 
                 if (due.created() > 0 || due.failed() > 0) {
 

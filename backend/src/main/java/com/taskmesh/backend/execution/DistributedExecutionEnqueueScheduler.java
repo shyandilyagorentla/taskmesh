@@ -1,5 +1,8 @@
 package com.taskmesh.backend.execution;
 
+import static com.taskmesh.backend.observability.RuntimeMetrics.Operation.*;
+import static com.taskmesh.backend.observability.RuntimeMetrics.Outcome.*;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +37,14 @@ public final class DistributedExecutionEnqueueScheduler {
     private final JdbcTemplate jdbc;
 
     private final int batchSize;
+
+    private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+            com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+        this.runtimeMetrics = metrics;
+    }
 
     public DistributedExecutionEnqueueScheduler(
 
@@ -107,6 +118,13 @@ public final class DistributedExecutionEnqueueScheduler {
     }
 
     public ExecutionQueueService.QueueResult runOnce() {
+        var result = runtimeMetrics.observe(DISTRIBUTED_ENQUEUE, this::runEnqueue,
+                value -> value.failed() > 0 ? DEGRADED : SUCCESS);
+        runtimeMetrics.mutations(DISTRIBUTED_ENQUEUE, result.enqueued());
+        return result;
+    }
+
+    private ExecutionQueueService.QueueResult runEnqueue() {
 
         if (TransactionSynchronizationManager
                 .isActualTransactionActive()) {

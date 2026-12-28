@@ -1,5 +1,8 @@
 package com.taskmesh.backend.execution;
 
+import static com.taskmesh.backend.observability.RuntimeMetrics.Operation.*;
+import static com.taskmesh.backend.observability.RuntimeMetrics.Outcome.*;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,6 +33,14 @@ public final class LocalExecutionPoller
     private boolean started;
 
     private boolean closed;
+
+    private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+            com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+        this.runtimeMetrics = metrics;
+    }
 
     public LocalExecutionPoller(
             LocalExecutionProcessor processor,
@@ -110,7 +121,13 @@ public final class LocalExecutionPoller
 
         try {
 
-            processor.processNext(batchSize);
+            runtimeMetrics.observe(LOCAL_POLL,
+                    () -> processor.processNext(batchSize),
+                    result -> switch (result) {
+                        case APPLIED -> SUCCESS;
+                        case IDLE, NO_CAPACITY -> SKIPPED;
+                        default -> DEGRADED;
+                    });
 
         } catch (RuntimeException exception) {
 

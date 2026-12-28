@@ -1,5 +1,8 @@
 package com.taskmesh.backend.worker.presence;
 
+import static com.taskmesh.backend.observability.RuntimeMetrics.Operation.*;
+import static com.taskmesh.backend.observability.RuntimeMetrics.Outcome.*;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -21,6 +24,14 @@ public class WorkerPresenceReconciliationScheduler {
             batches;
 
     private final int batchSize;
+
+    private com.taskmesh.backend.observability.RuntimeMetrics runtimeMetrics =
+            com.taskmesh.backend.observability.RuntimeMetrics.disabled();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureRuntimeMetrics(com.taskmesh.backend.observability.RuntimeMetrics metrics) {
+        this.runtimeMetrics = metrics;
+    }
 
     public WorkerPresenceReconciliationScheduler(
             WorkerPresenceReconciliationBatchService batches,
@@ -53,7 +64,13 @@ public class WorkerPresenceReconciliationScheduler {
 
         try {
 
-            var result = batches.runBatch(batchSize);
+            var result = runtimeMetrics.observe(PRESENCE_RECONCILIATION,
+                    () -> batches.runBatch(batchSize),
+                    value -> value.failed() > 0 || value.count(LOOKUP_FAILED) > 0
+                            || value.count(INVALID_PRESENCE) > 0
+                            || value.count(MISSING_BEYOND_GRACE) > 0
+                            || value.count(INSTANCE_MISMATCH) > 0 || value.count(CAPACITY_MISMATCH) > 0
+                            || value.count(ADMISSION_CONFLICT) > 0 || value.count(INVALID_DURABLE_STATE) > 0 ? DEGRADED : SUCCESS);
 
             boolean degraded =
                     result.failed() > 0

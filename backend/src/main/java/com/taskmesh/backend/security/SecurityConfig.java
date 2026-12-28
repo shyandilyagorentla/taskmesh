@@ -333,6 +333,15 @@ public class SecurityConfig {
                                         "ADMIN", "OPERATOR"
                                 )
 
+                                .requestMatchers(
+                                        HttpMethod.GET,
+                                        "/api/admin/analytics",
+                                        "/actuator/prometheus",
+                                        "/actuator/metrics",
+                                        "/actuator/metrics/**"
+                                )
+                                .hasRole("ADMIN")
+
                                 .anyRequest()
                                 .denyAll()
                 );
