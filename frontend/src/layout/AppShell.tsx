@@ -3,6 +3,8 @@ import { NavLink, Outlet } from 'react-router-dom'
 
 import {
   Activity,
+  Archive,
+  Users,
   CalendarClock,
   ClipboardList,
   Layers3,
@@ -40,19 +42,16 @@ export default function AppShell({
     { label: 'Executions', to: '/executions', icon: Activity },
     { label: 'Schedules', to: '/schedules', icon: CalendarClock },
     { label: 'Workflows', to: '/workflows', icon: Workflow },
-    ...(admin
-      ? [{ label: 'Analytics', to: '/analytics', icon: Activity }]
-      : []),
-    { label: 'Account', to: '/account', icon: UserRound },
-  ]
-
-  const planned = [
+    { label: 'Dead letters', to: '/dead-letters', icon: Archive },
     ...(admin
       ? [
-          { label: 'Workers', icon: Server },
-          { label: 'Audit logs', icon: ClipboardList },
+          { label: 'Workers', to: '/workers', icon: Server },
+          { label: 'Analytics', to: '/analytics', icon: Activity },
+          { label: 'Audit logs', to: '/audit-logs', icon: ClipboardList },
+          { label: 'Users', to: '/users', icon: Users },
         ]
       : []),
+    { label: 'Account', to: '/account', icon: UserRound },
   ]
 
   return (
@@ -98,19 +97,6 @@ export default function AppShell({
             )
           })}
 
-          <p className="tm-nav-title">Upcoming modules</p>
-
-          {planned.map(item => {
-            const Icon = item.icon
-
-            return (
-              <div className="tm-nav-planned" key={item.label}>
-                <Icon size={17} aria-hidden="true" />
-                <span>{item.label}</span>
-                <small>Planned</small>
-              </div>
-            )
-          })}
         </nav>
 
         <div className="tm-sidebar-footer">

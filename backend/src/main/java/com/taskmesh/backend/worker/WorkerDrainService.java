@@ -18,6 +18,10 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -56,6 +60,188 @@ public class WorkerDrainService {
             int maxConcurrentJobs,
             long version
     ) {}
+
+
+    public record WorkerInventoryItem(
+            long id,
+            String workerId,
+            UUID instanceId,
+            String workerName,
+            String softwareVersion,
+            WorkerStatus status,
+            int activeJobs,
+            int maxConcurrentJobs,
+            int heartbeatIntervalSeconds,
+            Instant registeredAt,
+            Instant lastHeartbeatAt,
+            Instant disconnectedAt,
+            boolean heartbeatOverdue,
+            long version
+    ) {}
+
+    public record WorkerInventoryPage(
+            List<WorkerInventoryItem> content,
+            int page,
+            int size,
+            boolean hasNext,
+            boolean hasPrevious,
+            Instant sampledAt
+    ) {
+        public WorkerInventoryPage {
+            content = List.copyOf(content);
+        }
+    }
+
+    /**
+     * Bounded operational inventory based on durable state.
+     *
+     * Redis presence and durable heartbeat information
+     * are deliberately not treated as interchangeable.
+     */
+    @PreAuthorize("hasRole('ADMIN')")
+    @Transactional(
+            isolation = Isolation.READ_COMMITTED,
+            timeout = 5
+    )
+    public WorkerInventoryPage inventory(
+            String workerId,
+            WorkerStatus status,
+            int page,
+            int size
+    ) {
+        requireAdministrator();
+
+        if (page < 0 || page > 1000
+                || size < 1 || size > 100) {
+            throw invalidRequest();
+        }
+
+        if (workerId != null) {
+            validateWorkerId(workerId);
+        }
+
+        Instant sampledAt = Objects.requireNonNull(
+                jdbc.queryForObject(
+                        "SELECT statement_timestamp()",
+                        OffsetDateTime.class
+                )
+        ).toInstant();
+
+        StringBuilder sql = new StringBuilder("""
+                SELECT id,
+                       worker_id,
+                       instance_id,
+                       worker_name,
+                       software_version,
+                       status,
+                       active_jobs,
+                       max_concurrent_jobs,
+                       heartbeat_interval_seconds,
+                       registered_at,
+                       last_heartbeat_at,
+                       disconnected_at,
+                       version
+                FROM workers
+                WHERE 1 = 1
+                """);
+
+        List<Object> parameters = new ArrayList<>();
+
+        if (workerId != null) {
+            sql.append(" AND worker_id = ?");
+            parameters.add(workerId);
+        }
+
+        if (status != null) {
+            sql.append(" AND status = ?");
+            parameters.add(status.name());
+        }
+
+        sql.append(" ORDER BY id ASC LIMIT ? OFFSET ?");
+
+        parameters.add(size + 1);
+        parameters.add(Math.multiplyExact(page, size));
+
+        var rows = jdbc.query(
+                sql.toString(),
+                (rs, row) -> {
+                    WorkerStatus workerStatus =
+                            WorkerStatus.valueOf(
+                                    rs.getString("status")
+                            );
+
+                    int heartbeatInterval =
+                            rs.getInt(
+                                    "heartbeat_interval_seconds"
+                            );
+
+                    OffsetDateTime heartbeat =
+                            rs.getObject(
+                                    "last_heartbeat_at",
+                                    OffsetDateTime.class
+                            );
+
+                    Instant lastHeartbeat = heartbeat == null
+                            ? null
+                            : heartbeat.toInstant();
+
+                    boolean heartbeatExpected =
+                            workerStatus == WorkerStatus.ONLINE
+                            || workerStatus == WorkerStatus.BUSY
+                            || workerStatus == WorkerStatus.DRAINING;
+
+                    boolean overdue = heartbeatExpected
+                            && (
+                                lastHeartbeat == null
+                                || lastHeartbeat.isBefore(
+                                    sampledAt.minusSeconds(
+                                        3L * heartbeatInterval
+                                    )
+                                )
+                            );
+
+                    OffsetDateTime disconnected =
+                            rs.getObject(
+                                    "disconnected_at",
+                                    OffsetDateTime.class
+                            );
+
+                    return new WorkerInventoryItem(
+                            rs.getLong("id"),
+                            rs.getString("worker_id"),
+                            rs.getObject("instance_id", UUID.class),
+                            rs.getString("worker_name"),
+                            rs.getString("software_version"),
+                            workerStatus,
+                            rs.getInt("active_jobs"),
+                            rs.getInt("max_concurrent_jobs"),
+                            heartbeatInterval,
+                            rs.getObject(
+                                "registered_at",
+                                OffsetDateTime.class
+                            ).toInstant(),
+                            lastHeartbeat,
+                            disconnected == null
+                                ? null
+                                : disconnected.toInstant(),
+                            overdue,
+                            rs.getLong("version")
+                    );
+                },
+                parameters.toArray()
+        );
+
+        boolean hasNext = rows.size() > size;
+
+        return new WorkerInventoryPage(
+                rows.subList(0, Math.min(size, rows.size())),
+                page,
+                size,
+                hasNext,
+                page > 0,
+                sampledAt
+        );
+    }
 
     public static final class DrainException
             extends RuntimeException {

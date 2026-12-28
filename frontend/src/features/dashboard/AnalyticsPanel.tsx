@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 import axios from 'axios'
 import { useLiveRefresh } from './useLiveRefresh'
 import ExecutionWatch from './ExecutionWatch'
+import OperationsSummary from '../operations/OperationsSummary'
 import type { FormEvent } from 'react'
 import { apiClient } from '../../api/client'
 
@@ -99,6 +100,9 @@ export default function AnalyticsPanel({
       Realtime connection: {live.status}
     </p>}
     {error && <p role="alert" className="mt-3 text-red-300">{error}</p>}
+    {managed && snapshot && (
+      <OperationsSummary snapshot={snapshot} />
+    )}
     {snapshot && <><p className="mt-4 text-xs text-slate-400">Sampled {new Date(snapshot.sampledAt).toLocaleString()} · {snapshot.windowSeconds / 60} min window</p>
       {groups.map(([name, keys]) => <div key={name} className="mt-5"><h4 className="mb-2 font-semibold">{name}</h4><div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{keys.map(key => <div key={key} className="rounded border border-slate-800 bg-slate-950 p-3"><p className="text-xs text-slate-400">{key.replaceAll('_',' ')}</p><p className="text-xl font-semibold tabular-nums">{snapshot.values[key] == null ? '—' : snapshot.values[key].toLocaleString(undefined, {maximumFractionDigits: 2})}</p></div>)}</div></div>)}
     </>}

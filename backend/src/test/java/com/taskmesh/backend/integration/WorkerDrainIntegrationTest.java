@@ -802,4 +802,87 @@ class WorkerDrainIntegrationTest {
 
         verifyStaleAdministratorAuthority(true);
     }
+
+    @Test
+    void shouldReturnBoundedWorkerInventoryToAdministrator()
+            throws Exception {
+
+        String before = workerSnapshot();
+
+        mvc.perform(
+                get("/api/admin/workers")
+                    .param("workerId", workerId)
+                    .param("status", "ONLINE")
+                    .param("page", "0")
+                    .param("size", "1")
+                    .header(
+                        "Authorization",
+                        "Bearer " + token(admin)
+                    )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(1))
+                .andExpect(jsonPath("$.content[0].workerId").value(workerId))
+                .andExpect(jsonPath("$.content[0].instanceId")
+                        .value(instanceId.toString()))
+                .andExpect(jsonPath("$.content[0].status").value("ONLINE"))
+                .andExpect(jsonPath("$.content[0].maxConcurrentJobs").value(2))
+                .andExpect(jsonPath("$.content[0].version").value(version()))
+                .andExpect(jsonPath("$.hasNext").value(false))
+                .andExpect(jsonPath("$.hasPrevious").value(false));
+
+        assertUnchanged(before);
+    }
+
+    @Test
+    void shouldRejectAnonymousWorkerInventory()
+            throws Exception {
+
+        mvc.perform(
+                get("/api/admin/workers")
+        ).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void shouldRejectNonAdministratorWorkerInventory()
+            throws Exception {
+
+        for (UserRole role : List.of(
+                UserRole.OPERATOR,
+                UserRole.VIEWER
+        )) {
+            AppUser actor = user(role);
+
+            mvc.perform(
+                    get("/api/admin/workers")
+                        .header(
+                            "Authorization",
+                            "Bearer " + token(actor)
+                        )
+            ).andExpect(status().isForbidden());
+        }
+    }
+
+    @Test
+    void shouldRejectInvalidWorkerInventoryPagination()
+            throws Exception {
+
+        mvc.perform(
+                get("/api/admin/workers")
+                    .param("size", "101")
+                    .header(
+                        "Authorization",
+                        "Bearer " + token(admin)
+                    )
+        ).andExpect(status().isBadRequest());
+
+        mvc.perform(
+                get("/api/admin/workers")
+                    .param("page", "-1")
+                    .header(
+                        "Authorization",
+                        "Bearer " + token(admin)
+                    )
+        ).andExpect(status().isBadRequest());
+    }
 }

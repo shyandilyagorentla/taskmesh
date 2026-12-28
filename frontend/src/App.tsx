@@ -12,6 +12,10 @@ import JobsPage, { CreateJobPage } from './features/workspace/JobsPage'
 import JobPage from './features/workspace/JobPage'
 import { ExecutionPage } from './features/workspace/ExecutionPages'
 import WorkflowsPage, { WorkflowPage } from './features/workspace/WorkflowPages'
+import WorkersPage, { WorkerPage } from './features/operations/WorkersPage'
+import DeadLettersPage, { DeadLetterPageView } from './features/operations/DeadLettersPage'
+import AuditPage, { AuditDetailPage } from './features/operations/AuditPages'
+import UsersPage, { UserPage } from './features/operations/UsersPage'
 import ErrorBoundary from './components/ErrorBoundary'
 import { PageHeading } from './components/Feedback'
 import { readTheme, saveTheme } from './theme/theme'
@@ -112,7 +116,19 @@ export default function App() {
                 <Route path="/workflows" element={<WorkflowsPage />} />
                 <Route path="/workflows/:workflowId" element={<WorkflowPage />} />
 
+                <Route path="/dead-letters"
+                  element={<DeadLettersPage />} />
+
+                <Route path="/dead-letters/:executionId"
+                  element={<DeadLetterPageView />} />
+
                 <Route element={<AdminOnly />}>
+                  <Route path="/workers" element={<WorkersPage />} />
+                  <Route path="/workers/:workerId" element={<WorkerPage />} />
+                  <Route path="/audit-logs" element={<AuditPage />} />
+                  <Route path="/audit-logs/:auditId" element={<AuditDetailPage />} />
+                  <Route path="/users" element={<UsersPage />} />
+                  <Route path="/users/:userId" element={<UserPage />} />
                   <Route
                     path="/analytics"
                     element={<AnalyticsPage />}

@@ -17,6 +17,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.taskmesh.common.domain.WorkerStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.web.bind.annotation.RequestParam;
+
 import java.util.Map;
 import java.util.UUID;
 
@@ -43,6 +47,21 @@ public class WorkerDrainController {
             @PositiveOrZero
             Long expectedVersion
     ) {}
+
+
+    @GetMapping
+    public ResponseEntity<WorkerDrainService.WorkerInventoryPage> inventory(
+            @RequestParam(required = false) String workerId,
+            @RequestParam(required = false) WorkerStatus status,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(
+                    service.inventory(workerId, status, page, size)
+                );
+    }
 
     @GetMapping("/{workerId}")
     public ResponseEntity<WorkerDrainService.WorkerState> get(

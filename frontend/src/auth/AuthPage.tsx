@@ -50,7 +50,7 @@ export default function AuthPage({
       <Navigate
         replace
         to={typeof from === 'string' &&
-          /^\/(?:analytics|account|jobs(?:\/(?:new|[1-9][0-9]*(?:\/(?:executions|schedules|dependencies))?))?|schedules|executions(?:\/[0-9a-fA-F-]{36})?|workflows(?:\/[0-9a-fA-F-]{36})?)$/.test(from)
+          /^\/(?:analytics|account|jobs(?:\/(?:new|[1-9][0-9]*(?:\/(?:executions|schedules|dependencies))?))?|schedules|executions(?:\/[0-9a-fA-F-]{36})?|workflows(?:\/[0-9a-fA-F-]{36})?|workers(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?|dead-letters(?:\/[0-9a-fA-F-]{36})?|audit-logs(?:\/[0-9a-fA-F-]{36})?|users(?:\/[1-9][0-9]*)?)$/.test(from)
           ? from
           : '/'}
       />

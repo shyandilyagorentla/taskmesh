@@ -841,3 +841,76 @@
     justify-content: center;
   }
 }
+
+/* Operations monitoring and administration */
+
+.tm-operations-grid {
+  display: grid;
+  grid-template-columns:
+    repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 14px;
+}
+
+.tm-between {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.tm-capacity {
+  display: grid;
+  gap: 9px;
+}
+
+.tm-capacity progress,
+.tm-utilization {
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  appearance: none;
+  border: 0;
+  background: var(--tm-border);
+  color: var(--tm-accent);
+  border-radius: 10px;
+}
+
+.tm-capacity progress::-webkit-progress-bar,
+.tm-utilization::-webkit-progress-bar {
+  background: var(--tm-border);
+  border-radius: 10px;
+}
+
+.tm-capacity progress::-webkit-progress-value,
+.tm-utilization::-webkit-progress-value {
+  background: #0d9488;
+  border-radius: 10px;
+}
+
+.tm-capacity progress::-moz-progress-bar,
+.tm-utilization::-moz-progress-bar {
+  background: #0d9488;
+  border-radius: 10px;
+}
+
+.tm-operations-summary {
+  margin-top: 24px;
+  margin-bottom: 24px;
+}
+
+.tm-metric-number {
+  font-size: 27px;
+  line-height: 1.3;
+  font-weight: 750;
+  margin-top: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-operations-grid strong,
+.tm-operations-grid dd {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 700px) {
+  .tm-operations-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

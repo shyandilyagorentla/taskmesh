@@ -151,6 +151,7 @@ public class SecurityConfig {
 
                                 .requestMatchers(
                                         HttpMethod.GET,
+                                        "/api/admin/workers",
                                         "/api/admin/workers/*"
                                 )
                                 .hasRole("ADMIN")
