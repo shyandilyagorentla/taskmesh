@@ -11,10 +11,20 @@ const groups: [string, string[]][] = [
   ['Last hour', ['completed_hour', 'succeeded_hour', 'cancelled_hour', 'dead_lettered_hour', 'mean_elapsed_seconds', 'attempt_failed_hour', 'attempt_timed_out_hour', 'attempt_abandoned_hour', 'attempt_succeeded_hour', 'attempt_mean_seconds']],
   ['Worker and delivery', ['workers_registered', 'workers_online_busy', 'workers_draining', 'workers_offline_unhealthy', 'durable_active_jobs', 'durable_total_capacity', 'eligible_active_jobs', 'eligible_capacity', 'heartbeat_overdue', 'active_leases', 'expired_active_leases', 'outbox_pending', 'outbox_processing', 'outbox_failed']],
 ]
-export default function AnalyticsPanel() {
+interface Props {
+  accessToken?: string
+  onSessionRejected?: () => void
+}
+
+export default function AnalyticsPanel({
+  accessToken,
+  onSessionRejected,
+}: Props = {}) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [token, setToken] = useState('')
+  const [localToken, setToken] = useState('')
+  const token = accessToken ?? localToken
+  const managed = accessToken !== undefined
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -61,6 +71,7 @@ export default function AnalyticsPanel() {
           setSnapshot(null)
           setToken('')
           setError('Session expired or administrator access revoked.')
+          onSessionRejected?.()
         } else {
           setError('Live refresh unavailable. Displaying the last successful snapshot.')
         }
@@ -68,19 +79,19 @@ export default function AnalyticsPanel() {
         return false
       }
     },
-    [token],
+    [token, onSessionRejected],
   )
 
-  const live = useLiveRefresh(token, refreshSnapshot)
+  const live = useLiveRefresh(token, refreshSnapshot, managed)
   return <section aria-label="Operational analytics" className="mt-8 rounded-2xl border border-slate-800 bg-slate-900/50 p-6">
     <h3 className="text-lg font-semibold text-white">Operational analytics</h3>
     <p className="text-sm text-slate-400">Administrator-only, read-only database snapshot. Durations in seconds. Heartbeat overdue is a diagnostic threshold, not Redis presence.</p>
-    {!token && <form onSubmit={signIn} className="mt-4 flex flex-wrap gap-3">
+    {!managed && !token && <form onSubmit={signIn} className="mt-4 flex flex-wrap gap-3">
       <label className="text-sm">Administrator email<input className="block rounded border border-slate-700 bg-slate-950 p-2" type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)}/></label>
       <label className="text-sm">Password<input className="block rounded border border-slate-700 bg-slate-950 p-2" type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)}/></label>
       <button className="self-end rounded bg-teal-700 px-4 py-2" disabled={busy}>Sign in for analytics</button>
     </form>}
-    {token && <div className="mt-4 flex gap-3"><button type="button" disabled={busy} onClick={live.refresh} className="rounded bg-teal-700 px-4 py-2">Refresh analytics</button><button type="button" disabled={busy} onClick={() => {setToken('');setSnapshot(null);setError('')}} className="rounded border border-slate-700 px-4 py-2">Sign out of analytics</button></div>}
+    {token && <div className="mt-4 flex gap-3"><button type="button" disabled={busy} onClick={live.refresh} className="rounded bg-teal-700 px-4 py-2">Refresh analytics</button>{!managed && <button type="button" disabled={busy} onClick={() => {setToken('');setSnapshot(null);setError('')}} className="rounded border border-slate-700 px-4 py-2">Sign out of analytics</button>}</div>}
     {token && <p
       aria-label="Realtime connection status"
       className="mt-3 text-sm text-teal-300"

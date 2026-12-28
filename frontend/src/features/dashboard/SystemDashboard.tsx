@@ -63,7 +63,11 @@ async function fetchDashboard(): Promise<DashboardState> {
   }
 }
 
-export default function SystemDashboard() {
+export default function SystemDashboard({
+  embedded = false,
+}: {
+  embedded?: boolean
+} = {}) {
   const [state, setState] =
     useState<DashboardState>(initialState)
 
@@ -173,7 +177,7 @@ export default function SystemDashboard() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-200">
-      <header className="border-b border-slate-800">
+      {!embedded && <header className="border-b border-slate-800">
         <div className="mx-auto flex max-w-7xl items-center
           justify-between px-6 py-5">
 
@@ -201,7 +205,7 @@ export default function SystemDashboard() {
             Development
           </span>
         </div>
-      </header>
+      </header>}
 
       <main className="mx-auto max-w-7xl px-6 py-10">
         <section className="mb-10 flex flex-wrap items-end
@@ -408,7 +412,7 @@ export default function SystemDashboard() {
           TaskMesh · Distributed Job Scheduling and
           Fault Tolerance Platform
         </footer>
-        <AnalyticsPanel />
+        {!embedded && <AnalyticsPanel />}
       </main>
     </div>
   )

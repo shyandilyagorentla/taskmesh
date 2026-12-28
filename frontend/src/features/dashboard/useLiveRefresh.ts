@@ -9,10 +9,11 @@ type Refresh = (signal: AbortSignal) => Promise<boolean>
 export function useLiveRefresh(
   token: string,
   read: Refresh,
+  immediate = false,
 ) {
   const connection = useMemo(
-    () => ({ token, read }),
-    [token, read],
+    () => ({ token, read, immediate }),
+    [token, read, immediate],
   )
 
   const [connectionState, setConnectionState] =
@@ -32,7 +33,7 @@ export function useLiveRefresh(
   const manualRefresh = useRef<() => void>(() => {})
 
   useEffect(() => {
-    const { token, read } = connection
+    const { token, read, immediate } = connection
 
     if (!token) return
 
@@ -146,6 +147,8 @@ export function useLiveRefresh(
     )
 
     client.activate()
+
+    if (immediate) requestRefresh()
 
     return () => {
       disposed = true
