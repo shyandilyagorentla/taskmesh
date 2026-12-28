@@ -49,7 +49,8 @@ export default function AuthPage({
     return (
       <Navigate
         replace
-        to={from === '/analytics' || from === '/account'
+        to={typeof from === 'string' &&
+          /^\/(?:analytics|account|jobs(?:\/(?:new|[1-9][0-9]*(?:\/(?:executions|schedules|dependencies))?))?|schedules|executions(?:\/[0-9a-fA-F-]{36})?|workflows(?:\/[0-9a-fA-F-]{36})?)$/.test(from)
           ? from
           : '/'}
       />

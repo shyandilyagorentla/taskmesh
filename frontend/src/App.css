@@ -597,3 +597,247 @@
     transition-duration: .01ms !important;
   }
 }
+
+/* Operational workspaces */
+
+.tm-stack {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.tm-section {
+  margin-top: 22px;
+}
+
+.tm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.tm-toolbar > .tm-field {
+  flex: 1 1 150px;
+}
+
+.tm-stack h2 {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+
+.tm-field select,
+.tm-field textarea {
+  width: 100%;
+  min-height: 45px;
+  background: var(--tm-bg);
+  color: var(--tm-text);
+  border: 1px solid var(--tm-border);
+  border-radius: 9px;
+  padding: 11px 13px;
+}
+
+.tm-field textarea {
+  resize: vertical;
+}
+
+.tm-field input:focus-visible,
+.tm-field select:focus-visible,
+.tm-field textarea:focus-visible,
+.tm-app button:focus-visible,
+.tm-app a:focus-visible {
+  outline: 2px solid var(--tm-accent);
+  outline-offset: 3px;
+}
+
+.tm-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  border: 0;
+  padding: 0;
+}
+
+.tm-field-wide {
+  grid-column: 1 / -1;
+}
+
+.tm-code-input,
+.tm-json,
+.tm-log {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tm-json {
+  padding: 16px;
+  background: var(--tm-bg);
+  color: var(--tm-text);
+  border: 1px solid var(--tm-border);
+  border-radius: 9px;
+  overflow: auto;
+  max-height: 420px;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.tm-table-scroll {
+  overflow-x: auto;
+}
+
+.tm-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.tm-table th {
+  padding: 13px;
+  background: var(--tm-raised);
+  color: var(--tm-muted);
+  font-weight: 600;
+}
+
+.tm-table td {
+  padding: 15px 13px;
+  border-bottom: 1px solid var(--tm-border);
+}
+
+.tm-table td small {
+  display: block;
+  margin-top: 5px;
+}
+
+.tm-table tbody tr:hover {
+  background: var(--tm-raised);
+}
+
+.tm-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--tm-raised);
+  border: 1px solid var(--tm-border);
+  color: var(--tm-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .025em;
+}
+
+.tm-status-positive {
+  color: var(--tm-success);
+}
+
+.tm-status-negative {
+  color: var(--tm-danger);
+}
+
+.tm-pagination {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--tm-muted);
+  font-size: 13px;
+}
+
+.tm-empty {
+  padding: 36px 20px;
+  border: 1px dashed var(--tm-border);
+  border-radius: 10px;
+  text-align: center;
+  color: var(--tm-muted);
+}
+
+.tm-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--tm-border);
+}
+
+.tm-tab {
+  padding: 11px 16px;
+  color: var(--tm-muted);
+  font-size: 13px;
+  border-bottom: 2px solid transparent;
+}
+
+.tm-tab-active {
+  color: var(--tm-accent);
+  border-color: var(--tm-accent);
+}
+
+.tm-subcard,
+.tm-graph-node {
+  padding: 18px;
+  border: 1px solid var(--tm-border);
+  background: var(--tm-raised);
+  border-radius: 12px;
+  min-width: 0;
+}
+
+.tm-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 43px;
+  font-size: 13px;
+}
+
+.tm-checkbox input {
+  accent-color: #0f766e;
+}
+
+.tm-log {
+  background: var(--tm-bg);
+  border: 1px solid var(--tm-border);
+  border-radius: 8px;
+  padding: 13px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tm-log small {
+  color: var(--tm-muted);
+}
+
+.tm-log p {
+  margin: 8px 0;
+  white-space: pre-wrap;
+}
+
+.tm-graph {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 14px;
+}
+
+.tm-graph-node {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 700px) {
+  .tm-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tm-toolbar > .tm-field {
+    flex-basis: 100%;
+  }
+
+  .tm-card {
+    padding: 16px;
+  }
+
+  .tm-pagination {
+    justify-content: center;
+  }
+}

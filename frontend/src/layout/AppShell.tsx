@@ -36,6 +36,10 @@ export default function AppShell({
 
   const navigation = [
     { label: 'Overview', to: '/', icon: LayoutDashboard },
+    { label: 'Jobs', to: '/jobs', icon: Layers3 },
+    { label: 'Executions', to: '/executions', icon: Activity },
+    { label: 'Schedules', to: '/schedules', icon: CalendarClock },
+    { label: 'Workflows', to: '/workflows', icon: Workflow },
     ...(admin
       ? [{ label: 'Analytics', to: '/analytics', icon: Activity }]
       : []),
@@ -43,9 +47,6 @@ export default function AppShell({
   ]
 
   const planned = [
-    { label: 'Jobs', icon: Layers3 },
-    { label: 'Schedules', icon: CalendarClock },
-    { label: 'Workflows', icon: Workflow },
     ...(admin
       ? [
           { label: 'Workers', icon: Server },

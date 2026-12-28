@@ -8,6 +8,10 @@ import AppShell from './layout/AppShell'
 import SystemDashboard from './features/dashboard/SystemDashboard'
 import AnalyticsPage from './features/dashboard/AnalyticsPage'
 import AccountPage from './features/account/AccountPage'
+import JobsPage, { CreateJobPage } from './features/workspace/JobsPage'
+import JobPage from './features/workspace/JobPage'
+import { ExecutionPage } from './features/workspace/ExecutionPages'
+import WorkflowsPage, { WorkflowPage } from './features/workspace/WorkflowPages'
 import ErrorBoundary from './components/ErrorBoundary'
 import { PageHeading } from './components/Feedback'
 import { readTheme, saveTheme } from './theme/theme'
@@ -82,6 +86,31 @@ export default function App() {
                 />
 
                 <Route path="/account" element={<AccountPage />} />
+
+                <Route path="/jobs" element={<JobsPage />} />
+                <Route path="/jobs/new" element={<CreateJobPage />} />
+                <Route path="/jobs/:jobId" element={<JobPage />} />
+
+                <Route path="/jobs/:jobId/executions"
+                  element={<JobPage section="executions" />} />
+
+                <Route path="/jobs/:jobId/schedules"
+                  element={<JobPage section="schedules" />} />
+
+                <Route path="/jobs/:jobId/dependencies"
+                  element={<JobPage section="dependencies" />} />
+
+                <Route path="/executions"
+                  element={<JobsPage key="executions" mode="executions" />} />
+
+                <Route path="/executions/:executionId"
+                  element={<ExecutionPage />} />
+
+                <Route path="/schedules"
+                  element={<JobsPage key="schedules" mode="schedules" />} />
+
+                <Route path="/workflows" element={<WorkflowsPage />} />
+                <Route path="/workflows/:workflowId" element={<WorkflowPage />} />
 
                 <Route element={<AdminOnly />}>
                   <Route
