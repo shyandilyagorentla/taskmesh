@@ -81,6 +81,84 @@ class WorkerLifecycleRuntimeTest {
         );
     }
 
+
+    @Test
+    void shouldRetryDrainedOfflineUntilBackendAcknowledges() {
+
+        startup.run(null);
+
+        runtime.run(null);
+
+        doThrow(
+                new WorkerRegistrationClient
+                        .RegistrationException(
+                                "Controlled retirement rejection"
+                        )
+        ).doAnswer(
+                invocation -> response(
+                        WorkerStatus.OFFLINE
+                )
+        ).when(client).offline(
+                any(),
+                eq(SECRET)
+        );
+
+        assertFalse(
+                runtime.tryReportDrainedOffline()
+        );
+
+        assertTrue(runtime.isOnline());
+
+        assertFalse(runtime.isOfflineReported());
+
+        assertTrue(
+                runtime.tryReportDrainedOffline()
+        );
+
+        assertFalse(runtime.isOnline());
+
+        assertTrue(runtime.isOfflineReported());
+
+        assertTrue(
+                runtime.tryReportDrainedOffline()
+        );
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> runtime.run(null)
+        );
+
+        runtime.destroy();
+
+        verify(client, times(2)).offline(
+                startup.request(),
+                SECRET
+        );
+    }
+
+    @Test
+    void shouldNotRetireAfterOfflineNotificationWasSuppressed() {
+
+        startup.run(null);
+
+        runtime.run(null);
+
+        runtime.suppressOfflineNotification();
+
+        assertFalse(
+                runtime.tryReportDrainedOffline()
+        );
+
+        assertFalse(runtime.isOfflineReported());
+
+        runtime.destroy();
+
+        verify(client, never()).offline(
+                any(),
+                anyString()
+        );
+    }
+
     @Test
     void shouldRegisterBeforeReadyAndReportOfflineOnShutdown() {
 

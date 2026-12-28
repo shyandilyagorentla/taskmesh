@@ -3,7 +3,7 @@ package com.taskmesh.backend.execution;
 import com.taskmesh.backend.entity.AuditLog;
 import com.taskmesh.backend.entity.JobExecution;
 import com.taskmesh.backend.event.LifecycleEventService;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.*;
 
@@ -348,7 +348,7 @@ public class DistributedExecutionRetryService {
 
     private final EntityManager entityManager;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -357,7 +357,7 @@ public class DistributedExecutionRetryService {
     public DistributedExecutionRetryService(
             JdbcTemplate jdbc,
             EntityManager entityManager,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             LifecycleEventService lifecycleEvents,
             ExecutionQueueAdmissionPolicy admission
     ) {
@@ -367,8 +367,8 @@ public class DistributedExecutionRetryService {
         this.entityManager =
                 Objects.requireNonNull(entityManager);
 
-        this.audits =
-                Objects.requireNonNull(audits);
+        this.auditWriter =
+                Objects.requireNonNull(auditWriter);
 
         this.lifecycleEvents =
                 Objects.requireNonNull(lifecycleEvents);
@@ -828,7 +828,7 @@ public class DistributedExecutionRetryService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendExecution(
                 eventType,
@@ -839,6 +839,63 @@ public class DistributedExecutionRetryService {
         entityManager.flush();
 
         return true;
+    }
+
+
+    /**
+     * Finds one specific retry candidate using the
+     * complete authoritative ownership predicate.
+     *
+     * Manual retry must never depend on whether an
+     * execution appears within a discovery batch.
+     *
+     * advance() independently revalidates this
+     * candidate under canonical lifecycle locks.
+     */
+    @Transactional(
+            readOnly = true,
+            isolation = Isolation.READ_COMMITTED
+    )
+    public java.util.Optional<Candidate>
+    findManualRetryCandidate(
+            long executionRowId,
+            UUID executionId,
+            long expectedVersion
+    ) {
+
+        if (executionRowId <= 0
+
+                || executionId == null
+
+                || executionId.equals(new UUID(0L, 0L))
+
+                || expectedVersion < 0) {
+
+            throw new IllegalArgumentException(
+                    "Invalid manual retry candidate identity"
+            );
+        }
+
+        var eligible = queryCandidates(
+                ELIGIBLE_SQL + """
+                        AND e.id = ?
+                        AND e.execution_id = ?
+                        AND e.version = ?
+                        """,
+
+                executionRowId,
+                executionId,
+                expectedVersion
+        );
+
+        if (eligible.size() > 1) {
+
+            throw new IllegalStateException(
+                    "Ambiguous manual retry ownership"
+            );
+        }
+
+        return eligible.stream().findFirst();
     }
 
     private List<Candidate> queryCandidates(

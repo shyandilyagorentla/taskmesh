@@ -7,7 +7,7 @@ import com.taskmesh.backend.event.LifecycleEventService;
 import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobExecution;
 
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 
 import com.taskmesh.common.domain.*;
@@ -39,7 +39,7 @@ public class ExecutionOutcomeService {
 
     private final JobExecutionRepository executionRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -49,13 +49,13 @@ public class ExecutionOutcomeService {
             LifecycleEventService lifecycleEvents,
             EntityManager entityManager,
             JobExecutionRepository executionRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             ExecutionResultValidator resultValidator
     ) {
 
         this.entityManager = entityManager;
         this.executionRepository = executionRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.lifecycleEvents = lifecycleEvents;
         this.resultValidator = resultValidator;
     }
@@ -134,7 +134,12 @@ public class ExecutionOutcomeService {
 
                         ? HandlerExecutionOutcome.failure(
                                 JobHandlerException.Code.CANCELLED,
-                                "Workflow cancellation requested"
+                                execution.getTriggerType()
+                                        == TriggerType.DEPENDENCY
+
+                                        ? "Workflow cancellation requested"
+
+                                        : "Execution cancellation requested"
                         )
 
                         : rejectedResult
@@ -205,9 +210,6 @@ public class ExecutionOutcomeService {
                         || (
                             execution.getStatus()
                                 == ExecutionStatus.CANCEL_REQUESTED
-
-                            && execution.getTriggerType()
-                                == TriggerType.DEPENDENCY
 
                             && execution.getCancellationRequestedAt()
                                 != null
@@ -547,7 +549,7 @@ public class ExecutionOutcomeService {
 
         audit.setMetadata(metadata);
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendExecution(
                 EventType.valueOf(action(execution.getStatus())),

@@ -8,6 +8,9 @@ import com.taskmesh.common.execution.WorkerExecutionResultCodec;
 
 import tools.jackson.databind.json.JsonMapper;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.charset.StandardCharsets;
 
 import java.time.Clock;
@@ -26,8 +29,21 @@ public final class WorkerExecutionCoordinator {
 
     private static final int MAX_RESULT_BYTES = 1048576;
 
+    private static final Logger log =
+            LoggerFactory.getLogger(
+                    WorkerExecutionCoordinator.class
+            );
+
+    private final WorkerExecutionLogBuffer logBuffer;
+
+    private final java.util.concurrent.atomic.AtomicInteger
+            diagnosticCollectors =
+                    new java.util.concurrent.atomic.AtomicInteger();
+
     private final Object claimAdmissionLock =
             new Object();
+
+    private volatile boolean drainRequested;
 
     private final WorkerExecutionEngine engine;
 
@@ -69,6 +85,29 @@ public final class WorkerExecutionCoordinator {
             > reporter,
             Clock clock
     ) {
+
+        this(
+                engine,
+                pending,
+                reporter,
+                clock,
+                null
+        );
+    }
+
+    WorkerExecutionCoordinator(
+            WorkerExecutionEngine engine,
+            WorkerPendingResults pending,
+            Function<
+                    WorkerExecutionResult,
+                    WorkerResultReportingClient.Disposition
+            > reporter,
+            Clock clock,
+            WorkerExecutionLogBuffer logBuffer
+    ) {
+
+        this.logBuffer = logBuffer;
+
 
         this.engine = Objects.requireNonNull(engine);
 
@@ -119,6 +158,11 @@ public final class WorkerExecutionCoordinator {
 
         synchronized (claimAdmissionLock) {
 
+            if (drainRequested) {
+
+                return Optional.empty();
+            }
+
             if (claiming) {
 
                 if (engine.availableSlots() <= 0
@@ -162,6 +206,11 @@ public final class WorkerExecutionCoordinator {
                         handlerSlot.orElseThrow();
 
                 admitted = true;
+
+                if (logBuffer != null) {
+
+                    diagnosticCollectors.incrementAndGet();
+                }
 
             } finally {
 
@@ -219,7 +268,16 @@ public final class WorkerExecutionCoordinator {
                     execution.released()
             );
 
+            collectDiagnostics(grant, result);
+
             return Optional.of(result);
+
+        } finally {
+
+            if (logBuffer != null) {
+
+                diagnosticCollectors.decrementAndGet();
+            }
         }
     }
 
@@ -245,6 +303,46 @@ public final class WorkerExecutionCoordinator {
      * Waits for the currently admitted HTTP claim,
      * if any, to finish its local admission decision.
      */
+    /**
+     * Closes new admission without invalidating
+     * reservations belonging to committed grants.
+     */
+    public void beginDrain() {
+
+        /*
+         * Publish the gate before waiting for the
+         * currently outstanding HTTP claim.
+         *
+         * Queued claim lanes must not start another
+         * request while drain waits for the lock.
+         */
+
+        drainRequested = true;
+
+        synchronized (claimAdmissionLock) {
+
+            /*
+             * The in-flight claim has now finished
+             * its result and handler reservations.
+             *
+             * Stop new result reservations, but
+             * retain existing reservations and
+             * reporting entries.
+             *
+             * Do NOT stop the execution engine:
+             * already-reserved grants may not yet
+             * have entered their handlers.
+             */
+
+            pending.stopAdmission();
+        }
+    }
+
+    public boolean hasPendingDiagnosticCollectors() {
+
+        return diagnosticCollectors.get() != 0;
+    }
+
     public void awaitClaimAdmission() {
 
         synchronized (claimAdmissionLock) {
@@ -404,5 +502,36 @@ public final class WorkerExecutionCoordinator {
                 && StandardCharsets.UTF_8
                         .newEncoder()
                         .canEncode(value);
+    }
+
+    /**
+     * The result reservation is already completed.
+     * Diagnostic failures must not invalidate it.
+     */
+    private void collectDiagnostics(
+
+            WorkerExecutionGrant grant,
+
+            WorkerExecutionResult result
+
+    ) {
+
+        if (logBuffer == null) {
+
+            return;
+        }
+
+        try {
+
+            logBuffer.offer(grant, result);
+
+        } catch (RuntimeException exception) {
+
+            log.warn(
+                    "Worker diagnostic collection failed: executionId={}, errorType={}",
+                    grant.executionId(),
+                    exception.getClass().getSimpleName()
+            );
+        }
     }
 }

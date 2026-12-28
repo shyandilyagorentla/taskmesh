@@ -118,6 +118,11 @@ public final class WorkerHeartbeatRuntime
 
     private void publishCycle(boolean closing) {
 
+        if (factory.isDrainCompleted()) {
+
+            return;
+        }
+
         try {
 
             var snapshot = factory.nextSnapshot();
@@ -140,6 +145,35 @@ public final class WorkerHeartbeatRuntime
                     null
             );
 
+            if (!closing
+                    && !snapshot.acceptingWork()
+                    && snapshot.occupiedExecutionSlots() == 0
+                    && snapshot.occupiedPendingResultSlots() == 0) {
+
+                /*
+                 * Recheck actual runtime reservations
+                 * before requesting durable retirement.
+                 *
+                 * Retirement rejection does not turn a
+                 * successful heartbeat into a failure.
+                 */
+
+                try {
+
+                    factory.tryCompleteDrain();
+
+                } catch (RuntimeException retirementFailure) {
+
+                    LOGGER.log(
+                            System.Logger.Level.WARNING,
+                            "Worker retirement check failed: "
+                                    + retirementFailure
+                                            .getClass()
+                                            .getSimpleName()
+                    );
+                }
+            }
+
         } catch (RuntimeException exception) {
 
             var previous = statistics;
@@ -160,6 +194,47 @@ public final class WorkerHeartbeatRuntime
                     previous.lastAcknowledgedSequence(),
                     failure
             );
+
+            if (!closing
+
+                    && exception instanceof
+                            WorkerHeartbeatHttpClient
+                                    .HeartbeatException notification
+
+                    && notification.reason()
+                            == WorkerHeartbeatHttpClient
+                                    .FailureReason.DRAIN_REQUIRED) {
+
+                /*
+                 * The HTTP client validated the
+                 * worker identity, instance and
+                 * heartbeat sequence.
+                 *
+                 * This rejected publication does
+                 * not advance the acknowledged
+                 * sequence.
+                 */
+
+                try {
+
+                    factory.beginDrain();
+
+                    LOGGER.log(
+                            System.Logger.Level.INFO,
+                            "Worker entered graceful drain"
+                    );
+
+                } catch (RuntimeException drainFailure) {
+
+                    LOGGER.log(
+                            System.Logger.Level.ERROR,
+
+                            "Worker drain coordination failed: "
+                                    + drainFailure.getClass()
+                                            .getSimpleName()
+                    );
+                }
+            }
 
             // Do not log credentials, request bodies
             // or arbitrary exception messages.

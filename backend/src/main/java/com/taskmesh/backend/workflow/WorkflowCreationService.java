@@ -1,7 +1,7 @@
 package com.taskmesh.backend.workflow;
 
 import com.taskmesh.backend.entity.AuditLog;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
@@ -85,7 +85,7 @@ public class WorkflowCreationService {
 
     private final WorkflowRepository workflows;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final EntityManager entityManager;
 
@@ -95,7 +95,7 @@ public class WorkflowCreationService {
 
             WorkflowRepository workflows,
 
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
 
             EntityManager entityManager
 
@@ -105,7 +105,7 @@ public class WorkflowCreationService {
 
         this.workflows = Objects.requireNonNull(workflows);
 
-        this.audits = Objects.requireNonNull(audits);
+        this.auditWriter = Objects.requireNonNull(auditWriter);
 
         this.entityManager =
                 Objects.requireNonNull(entityManager);
@@ -774,7 +774,7 @@ public class WorkflowCreationService {
 
         audit.setMetadata(Map.of());
 
-        audits.save(audit);
+        auditWriter.append(audit);
 
         entityManager.flush();
     }

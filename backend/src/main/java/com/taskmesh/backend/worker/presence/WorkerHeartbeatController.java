@@ -151,6 +151,39 @@ public class WorkerHeartbeatController {
                         .HeartbeatRejectedException exception
         ) {
 
+            if (exception.reason()
+                    == WorkerHeartbeatService.RejectionReason
+                            .DRAINING_WORKER_ACCEPTING_WORK) {
+
+                /*
+                 * Identity, instance and capacity have
+                 * already been validated under the
+                 * worker registry lock.
+                 *
+                 * This is a control notification,
+                 * not an accepted heartbeat.
+                 */
+
+                return ResponseEntity
+                        .status(HttpStatus.CONFLICT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header("Cache-Control", "no-store")
+                        .body(Map.of(
+                                "workerId",
+                                        snapshot.workerId(),
+
+                                "workerInstanceId",
+                                        snapshot.workerInstanceId()
+                                                .toString(),
+
+                                "heartbeatSequence",
+                                        snapshot.heartbeatSequence(),
+
+                                "disposition",
+                                        "DRAIN_REQUIRED"
+                        ));
+            }
+
             return ResponseEntity.status(
                     HttpStatus.CONFLICT
             ).build();

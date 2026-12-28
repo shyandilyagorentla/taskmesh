@@ -1,7 +1,7 @@
 package com.taskmesh.backend.security;
 
 import com.taskmesh.backend.entity.AuditLog;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
@@ -16,12 +16,12 @@ import java.util.Map;
 @Service
 public class SecurityAuditService {
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     public SecurityAuditService(
-            AuditLogRepository auditRepository
+            AuditWriteService auditWriter
     ) {
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
     }
 
     @Transactional
@@ -86,7 +86,7 @@ public class SecurityAuditService {
                 parseAddress(remoteAddress)
         );
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
     }
 
     @Transactional
@@ -118,7 +118,74 @@ public class SecurityAuditService {
 
         audit.setMetadata(Map.of());
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
+    }
+
+
+    /**
+     * Record successful administrative account access.
+     *
+     * Account contents, search filters, email addresses
+     * and authentication material are deliberately omitted.
+     */
+    @Transactional(
+            propagation = org.springframework.transaction
+                    .annotation.Propagation.MANDATORY
+    )
+    public void recordAccountRead(
+            long actorId,
+            Long targetId,
+            int returnedCount
+    ) {
+
+        if (actorId <= 0
+
+                || returnedCount < 0
+
+                || returnedCount > 100
+
+                || (targetId != null
+                    && (targetId <= 0 || returnedCount != 1))) {
+
+            throw new IllegalArgumentException(
+                    "Invalid administrative account audit"
+            );
+        }
+
+        AuditLog audit = new AuditLog();
+
+        audit.setActorType(AuditActorType.USER);
+        audit.setActorUserId(actorId);
+        audit.setActorIdentifier("user:" + actorId);
+
+        audit.setResourceType("USER");
+
+        audit.setOutcome(AuditOutcome.SUCCESS);
+
+        if (targetId == null) {
+
+            audit.setAction("USER_LIST_ACCESSED");
+
+            audit.setDescription(
+                    "Administrator accessed account listing"
+            );
+
+        } else {
+
+            audit.setAction("USER_DETAILS_ACCESSED");
+
+            audit.setResourceId(targetId.toString());
+
+            audit.setDescription(
+                    "Administrator accessed account details"
+            );
+        }
+
+        audit.setMetadata(
+                Map.of("returnedCount", returnedCount)
+        );
+
+        auditWriter.append(audit);
     }
 
     private static InetAddress parseAddress(

@@ -171,6 +171,19 @@ abstract class SchedulerRegressionSupport
 
         jdbcTemplate.update(
                 """
+                DELETE FROM execution_logs
+                WHERE execution_id IN (
+                    SELECT e.id
+                    FROM job_executions e
+                    JOIN jobs j ON j.id = e.job_id
+                    WHERE j.created_by = ?
+                )
+                """,
+                actor.getId()
+        );
+
+        jdbcTemplate.update(
+                """
                 DELETE FROM job_executions
                 WHERE job_id IN (
                     SELECT id FROM jobs WHERE created_by = ?

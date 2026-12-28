@@ -2849,6 +2849,551 @@ class DeadLetterManagementIntegrationTest
 
 
 
+
+    private int replayAuthorizationBackendPid() {
+
+        return jdbcTemplate.queryForObject(
+                "SELECT pg_backend_pid()",
+                Integer.class
+        );
+    }
+
+    private void configureReplayAuthorizationTimeouts() {
+
+        jdbcTemplate.execute(
+                "SET LOCAL lock_timeout = '15s'"
+        );
+
+        jdbcTemplate.execute(
+                "SET LOCAL statement_timeout = '20s'"
+        );
+    }
+
+    private void awaitReplayAuthorizationBlocking(
+            int blockingPid,
+            int waitingPid
+    ) throws InterruptedException {
+
+        assertNotEquals(
+                blockingPid,
+                waitingPid
+        );
+
+        long deadline = System.nanoTime()
+                + TimeUnit.SECONDS.toNanos(10);
+
+        while (System.nanoTime() < deadline) {
+
+            Boolean blocked = jdbcTemplate.queryForObject(
+                    """
+                    SELECT CAST(? AS integer) =
+                           ANY(
+                               pg_blocking_pids(
+                                   CAST(? AS integer)
+                               )
+                           )
+                    """,
+                    Boolean.class,
+                    blockingPid,
+                    waitingPid
+            );
+
+            if (Boolean.TRUE.equals(blocked)) {
+
+                return;
+            }
+
+            Thread.sleep(20);
+        }
+
+        fail(
+                "Expected PostgreSQL authorization contention"
+        );
+    }
+
+    private void changeReplayActorAuthorization(
+            boolean demote
+    ) {
+
+        int updated;
+
+        if (demote) {
+
+            updated = jdbcTemplate.update(
+                    """
+                    UPDATE app_users
+
+                    SET role = 'VIEWER',
+                        version = version + 1
+
+                    WHERE id = ?
+                      AND enabled = TRUE
+                      AND role IN ('ADMIN', 'OPERATOR')
+                    """,
+                    actor.getId()
+            );
+
+        } else {
+
+            updated = jdbcTemplate.update(
+                    """
+                    UPDATE app_users
+
+                    SET enabled = FALSE,
+                        version = version + 1
+
+                    WHERE id = ?
+                      AND enabled = TRUE
+                    """,
+                    actor.getId()
+            );
+        }
+
+        assertEquals(1, updated);
+    }
+
+    private void verifyReplayAuthorizationRace(
+            boolean replayFirst,
+            boolean demote
+    ) throws Exception {
+
+        assertEquals(
+                "taskmesh_test",
+
+                jdbcTemplate.queryForObject(
+                        "SELECT current_database()",
+                        String.class
+                )
+        );
+
+        var claim = createReplayableFailure();
+
+        var original = reload(claim);
+
+        var registryBefore = registry(claim.id());
+
+        UUID requestId = UUID.randomUUID();
+
+        var accountBefore = jdbcTemplate.queryForMap(
+                """
+                SELECT enabled, role, version
+                FROM app_users
+                WHERE id = ?
+                """,
+                actor.getId()
+        );
+
+        assertEquals(
+                Boolean.TRUE,
+                accountBefore.get("enabled")
+        );
+
+        assertTrue(
+                List.of("ADMIN", "OPERATOR")
+                        .contains(
+                                accountBefore.get("role")
+                        )
+        );
+
+        long accountVersion =
+                ((Number) accountBefore.get("version"))
+                        .longValue();
+
+        var tx = new TransactionTemplate(
+                transactionManager
+        );
+
+        tx.setPropagationBehavior(
+                org.springframework.transaction
+                        .TransactionDefinition
+                        .PROPAGATION_REQUIRES_NEW
+        );
+
+        tx.setIsolationLevel(
+                org.springframework.transaction
+                        .TransactionDefinition
+                        .ISOLATION_READ_COMMITTED
+        );
+
+        tx.setTimeout(30);
+
+        var firstPid =
+                new CompletableFuture<Integer>();
+
+        var secondPid =
+                new CompletableFuture<Integer>();
+
+        var releaseFirst =
+                new CountDownLatch(1);
+
+        var replayResponse =
+                new AtomicReference<
+                        DeadLetterDtos.ReplayResponse
+                >();
+
+        Runnable replayOperation = () -> {
+
+            // Existing JWT identity is intentionally
+            // retained even if the database role changes.
+
+            replayResponse.set(
+                    replay(
+                            claim.executionId(),
+                            requestId,
+                            0L
+                    )
+            );
+        };
+
+        Runnable accountOperation =
+                () -> changeReplayActorAuthorization(
+                        demote
+                );
+
+        Runnable firstOperation = replayFirst
+                ? replayOperation
+                : accountOperation;
+
+        Runnable secondOperation = replayFirst
+                ? accountOperation
+                : replayOperation;
+
+        ExecutorService executor =
+                Executors.newFixedThreadPool(2);
+
+        try {
+
+            Future<?> first = executor.submit(
+                    () -> tx.executeWithoutResult(
+                            status -> {
+
+                                try {
+
+                                    configureReplayAuthorizationTimeouts();
+
+                                    int pid =
+                                            replayAuthorizationBackendPid();
+
+                                    firstOperation.run();
+
+                                    firstPid.complete(pid);
+
+                                    try {
+
+                                        assertTrue(
+                                                releaseFirst.await(
+                                                        20,
+                                                        TimeUnit.SECONDS
+                                                )
+                                        );
+
+                                    } catch (
+                                            InterruptedException exception
+                                    ) {
+
+                                        Thread.currentThread()
+                                                .interrupt();
+
+                                        throw new IllegalStateException(
+                                                "Replay race interrupted",
+                                                exception
+                                        );
+                                    }
+
+                                } catch (
+                                        RuntimeException | Error failure
+                                ) {
+
+                                    firstPid.completeExceptionally(
+                                            failure
+                                    );
+
+                                    throw failure;
+                                }
+                            }
+                    )
+            );
+
+            int blockingPid = firstPid.get(
+                    15,
+                    TimeUnit.SECONDS
+            );
+
+            Future<?> second = executor.submit(
+                    () -> tx.executeWithoutResult(
+                            status -> {
+
+                                configureReplayAuthorizationTimeouts();
+
+                                secondPid.complete(
+                                        replayAuthorizationBackendPid()
+                                );
+
+                                secondOperation.run();
+                            }
+                    )
+            );
+
+            int waitingPid = secondPid.get(
+                    10,
+                    TimeUnit.SECONDS
+            );
+
+            awaitReplayAuthorizationBlocking(
+                    blockingPid,
+                    waitingPid
+            );
+
+            assertFalse(
+                    second.isDone(),
+                    "Competing transaction must remain blocked"
+            );
+
+            releaseFirst.countDown();
+
+            first.get(
+                    20,
+                    TimeUnit.SECONDS
+            );
+
+            if (replayFirst) {
+
+                second.get(
+                        20,
+                        TimeUnit.SECONDS
+                );
+
+            } else {
+
+                ExecutionException failure = assertThrows(
+                        ExecutionException.class,
+
+                        () -> second.get(
+                                20,
+                                TimeUnit.SECONDS
+                        )
+                );
+
+                var rejection = assertInstanceOf(
+                        DeadLetterException.class,
+
+                        failure.getCause()
+                );
+
+                assertEquals(
+                        DeadLetterException.Code
+                                .DEAD_LETTER_FORBIDDEN,
+
+                        rejection.getCode()
+                );
+            }
+
+        } finally {
+
+            releaseFirst.countDown();
+
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(
+                            30,
+                            TimeUnit.SECONDS
+                    )
+            );
+        }
+
+        var accountAfter = jdbcTemplate.queryForMap(
+                """
+                SELECT enabled, role, version
+                FROM app_users
+                WHERE id = ?
+                """,
+                actor.getId()
+        );
+
+        assertEquals(
+                accountVersion + 1,
+
+                ((Number) accountAfter.get("version"))
+                        .longValue()
+        );
+
+        if (demote) {
+
+            assertEquals(
+                    "VIEWER",
+                    accountAfter.get("role")
+            );
+
+            assertEquals(
+                    Boolean.TRUE,
+                    accountAfter.get("enabled")
+            );
+
+        } else {
+
+            assertEquals(
+                    Boolean.FALSE,
+                    accountAfter.get("enabled")
+            );
+
+            assertEquals(
+                    accountBefore.get("role"),
+                    accountAfter.get("role")
+            );
+        }
+
+        assertOriginalUnchanged(
+                original,
+                reload(claim)
+        );
+
+        if (replayFirst) {
+
+            var response = replayResponse.get();
+
+            assertNotNull(response);
+
+            assertFalse(response.duplicate());
+
+            assertEquals(
+                    requestId,
+                    response.requestId()
+            );
+
+            assertReplayRecordedExactlyOnce(
+                    claim,
+                    response
+            );
+
+            assertEquals(
+                    1L,
+                    dedicatedReplayEventCount(
+                            claim.executionId()
+                    )
+            );
+
+            assertEquals(
+                    1L,
+                    dedicatedReplayAuditCount(
+                            claim.executionId()
+                    )
+            );
+
+            // An existing replay request identifier
+            // must never bypass current authorization.
+
+            assertCode(
+                    DeadLetterException.Code
+                            .DEAD_LETTER_FORBIDDEN,
+
+                    () -> replay(
+                            claim.executionId(),
+                            requestId,
+                            0L
+                    )
+            );
+
+            assertReplayRecordedExactlyOnce(
+                    claim,
+                    response
+            );
+
+            assertEquals(
+                    1L,
+                    dedicatedReplayEventCount(
+                            claim.executionId()
+                    )
+            );
+
+            assertEquals(
+                    1L,
+                    dedicatedReplayAuditCount(
+                            claim.executionId()
+                    )
+            );
+
+        } else {
+
+            assertNull(replayResponse.get());
+
+            assertEquals(
+                    registryBefore,
+                    registry(claim.id())
+            );
+
+            assertTrue(
+                    registry(claim.id()).isOpen()
+            );
+
+            assertEquals(
+                    1L,
+                    executionCount(claim.jobId())
+            );
+
+            assertTrue(
+                    deadLetters.findByReplayRequestId(
+                            requestId
+                    ).isEmpty()
+            );
+
+            assertEquals(
+                    0L,
+                    dedicatedReplayEventCount(
+                            claim.executionId()
+                    )
+            );
+
+            assertEquals(
+                    0L,
+                    dedicatedReplayAuditCount(
+                            claim.executionId()
+                    )
+            );
+        }
+    }
+
+    @Test
+    void shouldRejectReplayAfterConcurrentAccountDeactivation()
+            throws Exception {
+
+        verifyReplayAuthorizationRace(
+                false,
+                false
+        );
+    }
+
+    @Test
+    void shouldRejectReplayAfterConcurrentRoleDemotion()
+            throws Exception {
+
+        verifyReplayAuthorizationRace(
+                false,
+                true
+        );
+    }
+
+    @Test
+    void shouldCommitAuthorizedReplayBeforeWaitingDeactivation()
+            throws Exception {
+
+        verifyReplayAuthorizationRace(
+                true,
+                false
+        );
+    }
+
+    @Test
+    void shouldCommitAuthorizedReplayBeforeWaitingRoleDemotion()
+            throws Exception {
+
+        verifyReplayAuthorizationRace(
+                true,
+                true
+        );
+    }
+
+
     private long dedicatedReplayEventCount(
             UUID originalExecutionId
     ) {

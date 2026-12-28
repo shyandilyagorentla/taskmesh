@@ -5,7 +5,7 @@ import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
 
 import com.taskmesh.backend.entity.AuditLog;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import java.util.Map;
 import jakarta.persistence.EntityManager;
@@ -101,19 +101,19 @@ public class DependencyManagementService {
 
     private final JdbcTemplate jdbc;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final EntityManager entityManager;
 
     public DependencyManagementService(
             JdbcTemplate jdbc,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             EntityManager entityManager
     ) {
 
         this.jdbc = Objects.requireNonNull(jdbc);
 
-        this.audits = Objects.requireNonNull(audits);
+        this.auditWriter = Objects.requireNonNull(auditWriter);
 
         this.entityManager =
                 Objects.requireNonNull(entityManager);
@@ -517,7 +517,7 @@ public class DependencyManagementService {
 
         audit.setMetadata(Map.of());
 
-        audits.save(audit);
+        auditWriter.append(audit);
 
         entityManager.flush();
     }

@@ -1,6 +1,8 @@
 package com.taskmesh.backend.integration;
 
 import com.taskmesh.common.execution.WorkerExecutionResultCodec;
+import com.taskmesh.common.execution.WorkerExecutionLogReceipt;
+import com.taskmesh.common.execution.WorkerExecutionLogReceiptCodec;
 
 import org.springframework.boot.test.web.server.LocalServerPort;
 
@@ -542,6 +544,16 @@ class WorkerResultReceiptHttpIntegrationTest {
 
             jdbc.update(
                     """
+                    DELETE FROM execution_logs
+                    WHERE execution_id = ?
+                      AND attempt_id = ?
+                    """,
+                    fixture.executionRowId(),
+                    fixture.attemptId()
+            );
+
+            jdbc.update(
+                    """
                     DELETE FROM worker_result_inbox
                     WHERE attempt_id = ?
                     """,
@@ -1065,6 +1077,448 @@ class WorkerResultReceiptHttpIntegrationTest {
                     1,
                     receiptCount(fixture)
             );
+        }
+    }
+
+    private final WorkerExecutionLogReceiptCodec logCodec =
+            new WorkerExecutionLogReceiptCodec();
+
+    private WorkerExecutionLogReceipt logRequest(
+            WorkerExecutionResult report
+    ) {
+
+        return new WorkerExecutionLogReceipt(
+
+                UUID.randomUUID(),
+                report.assignmentEventId(),
+                report.executionId(),
+                report.jobId(),
+                report.attemptId(),
+                report.attemptNumber(),
+                report.workerId(),
+                report.workerInstanceId(),
+                report.fencingToken(),
+                report.executionVersion()
+        );
+    }
+
+    private void bindDiagnosticOwnership(Fixture fixture) {
+
+        transaction().executeWithoutResult(status -> {
+
+            jdbc.update(
+                    """
+                    UPDATE job_executions
+                    SET execution_engine = 'DISTRIBUTED'
+                    WHERE id = ?
+                    """,
+                    fixture.executionRowId()
+            );
+
+            jdbc.update(
+                    """
+                    UPDATE execution_attempts
+                    SET assignment_event_id = ?
+                    WHERE id = ?
+                    """,
+                    fixture.assignmentId(),
+                    fixture.attemptId()
+            );
+        });
+    }
+
+    private WorkerExecutionLogReceipt durableLogRequest(
+            Fixture fixture
+    ) {
+
+        var report = report(fixture);
+
+        assertEquals(
+                DURABLY_RECEIVED,
+                committedReceiptService.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        bindDiagnosticOwnership(fixture);
+
+        return logRequest(report);
+    }
+
+    private long logCount(Fixture fixture) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM execution_logs
+                WHERE execution_id = ?
+                  AND attempt_id = ?
+                """,
+                Long.class,
+                fixture.executionRowId(),
+                fixture.attemptId()
+        );
+    }
+
+    private HttpResponse<byte[]> sendLog(
+
+            HttpClient client,
+
+            byte[] body,
+
+            String secret,
+
+            boolean chunked
+
+    ) throws Exception {
+
+        var builder = HttpRequest.newBuilder(
+                URI.create(
+                        "http://127.0.0.1:"
+                        + port
+                        + WorkerExecutionLogReceipt.PATH
+                )
+        )
+        .timeout(Duration.ofSeconds(10))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+
+        if (secret != null) {
+
+            builder.header(
+                    "X-TaskMesh-Worker-Id",
+                    HTTP_WORKER
+            );
+
+            builder.header(
+                    "X-TaskMesh-Worker-Secret",
+                    secret
+            );
+        }
+
+        var publisher = chunked
+
+                ? HttpRequest.BodyPublishers.ofInputStream(
+                        () -> new java.io.ByteArrayInputStream(body)
+                )
+
+                : HttpRequest.BodyPublishers.ofByteArray(body);
+
+        return client.send(
+                builder.POST(publisher).build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+    }
+
+    @Test
+    void shouldAcknowledgeWorkerLogsOnlyAfterDurablePersistence()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        try (var client = httpClient()) {
+
+            var first = sendLog(
+                    client,
+                    logCodec.encode(request),
+                    HTTP_SECRET,
+                    false
+            );
+
+            assertEquals(200, first.statusCode());
+
+            var ack = logCodec.decodeAcknowledgment(
+                    first.body(),
+                    request.batchId()
+            );
+
+            assertEquals(
+                    WorkerExecutionLogReceipt.Disposition
+                            .DURABLY_RECEIVED,
+                    ack.disposition()
+            );
+
+            assertEquals(
+                    List.of(2L),
+                    concurrently(
+                            List.<Callable<Long>>of(
+                                    () -> logCount(fixture)
+                            )
+                    )
+            );
+
+            var retry = sendLog(
+                    client,
+                    logCodec.encode(request),
+                    HTTP_SECRET,
+                    false
+            );
+
+            assertEquals(200, retry.statusCode());
+
+            assertEquals(
+                    WorkerExecutionLogReceipt.Disposition
+                            .DURABLE_DUPLICATE,
+
+                    logCodec.decodeAcknowledgment(
+                            retry.body(),
+                            request.batchId()
+                    ).disposition()
+            );
+
+            assertEquals(2L, logCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldRejectMissingAndInvalidWorkerLogCredentials()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        try (var client = httpClient()) {
+
+            for (String secret : new String[]{
+                    null,
+                    "b".repeat(64)
+            }) {
+
+                assertEquals(
+                        401,
+                        sendLog(
+                                client,
+                                logCodec.encode(request),
+                                secret,
+                                false
+                        ).statusCode()
+                );
+            }
+
+            assertEquals(0L, logCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldRejectWorkerLogPrincipalAndFencingMismatch()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        String valid = new String(
+                logCodec.encode(request),
+                java.nio.charset.StandardCharsets.UTF_8
+        );
+
+        try (var client = httpClient()) {
+
+            for (String invalid : List.of(
+
+                    valid.replace(
+                            "\"workerId\":\"" + HTTP_WORKER + "\"",
+                            "\"workerId\":\"unrelated-worker\""
+                    ),
+
+                    valid.replace(
+                            "\"fencingToken\":" + request.fencingToken(),
+                            "\"fencingToken\":" + (
+                                    request.fencingToken() + 1
+                            )
+                    )
+            )) {
+
+                assertNotEquals(valid, invalid);
+
+                assertEquals(
+                        403,
+                        sendLog(
+                                client,
+                                invalid.getBytes(
+                                        java.nio.charset.StandardCharsets.UTF_8
+                                ),
+                                HTTP_SECRET,
+                                false
+                        ).statusCode()
+                );
+            }
+
+            assertEquals(0L, logCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldReturnRetryableResponseUntilResultReceiptExists()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var report = report(fixture);
+
+        bindDiagnosticOwnership(fixture);
+
+        var request = logRequest(report);
+
+        try (var client = httpClient()) {
+
+            var response = sendLog(
+                    client,
+                    logCodec.encode(request),
+                    HTTP_SECRET,
+                    false
+            );
+
+            assertEquals(503, response.statusCode());
+
+            assertEquals(0L, logCount(fixture));
+
+            assertEquals(0, receiptCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldRejectLogsForRejectedResultReceipt()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        transaction().executeWithoutResult(status -> {
+
+            jdbc.update(
+                    """
+                    UPDATE worker_result_inbox
+                    SET status = 'REJECTED',
+                        rejection_reason = 'CONTROLLED_TEST',
+                        processed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP,
+                        version = version + 1
+                    WHERE attempt_id = ?
+                    """,
+                    fixture.attemptId()
+            );
+        });
+
+        try (var client = httpClient()) {
+
+            assertEquals(
+                    409,
+                    sendLog(
+                            client,
+                            logCodec.encode(request),
+                            HTTP_SECRET,
+                            false
+                    ).statusCode()
+            );
+
+            assertEquals(0L, logCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldRejectMalformedWorkerLogProtocolOverHttp()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        String valid = new String(
+                logCodec.encode(request),
+                java.nio.charset.StandardCharsets.UTF_8
+        );
+
+        try (var client = httpClient()) {
+
+            for (String invalid : List.of(
+
+                    valid.replaceFirst(
+                            "\\{",
+                            "{\"logs\":[],"
+                    ),
+
+                    valid.replaceFirst(
+                            "\\{",
+                            "{\"jobId\":20,"
+                    ),
+
+                    valid + "{}",
+
+                    "{}",
+
+                    ""
+            )) {
+
+                assertEquals(
+                        400,
+                        sendLog(
+                                client,
+                                invalid.getBytes(
+                                        java.nio.charset.StandardCharsets.UTF_8
+                                ),
+                                HTTP_SECRET,
+                                false
+                        ).statusCode()
+                );
+            }
+
+            assertEquals(0L, logCount(fixture));
+        }
+    }
+
+    @Test
+    void shouldRejectOversizedFixedAndChunkedWorkerLogBodies()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = durableLogRequest(fixture);
+
+        byte[] oversized = new byte[
+                WorkerExecutionLogReceipt.MAX_REQUEST_BYTES + 1
+        ];
+
+        java.util.Arrays.fill(
+                oversized,
+                (byte) 'x'
+        );
+
+        try (var client = httpClient()) {
+
+            for (boolean chunked : new boolean[]{
+                    false, true
+            }) {
+
+                assertEquals(
+                        413,
+                        sendLog(
+                                client,
+                                oversized,
+                                HTTP_SECRET,
+                                chunked
+                        ).statusCode()
+                );
+            }
+
+            assertEquals(0L, logCount(fixture));
+
+            assertEquals(
+                    200,
+                    sendLog(
+                            client,
+                            logCodec.encode(request),
+                            HTTP_SECRET,
+                            false
+                    ).statusCode()
+            );
+
+            assertEquals(2L, logCount(fixture));
         }
     }
 }

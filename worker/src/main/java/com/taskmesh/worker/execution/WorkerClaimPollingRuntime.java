@@ -118,12 +118,21 @@ public final class WorkerClaimPollingRuntime
             return;
         }
 
-        if (!runtime.isAccepting()) {
+        if (!runtime.isAccepting()
+                && !runtime.isDraining()) {
 
             throw new IllegalStateException(
                     "Claim polling requires an active execution runtime"
             );
         }
+
+        /*
+         * A heartbeat can receive a drain command
+         * before claim polling starts.
+         *
+         * Starting the polling scheduler remains
+         * safe: pollOnce checks runtime admission.
+         */
 
         started = true;
 

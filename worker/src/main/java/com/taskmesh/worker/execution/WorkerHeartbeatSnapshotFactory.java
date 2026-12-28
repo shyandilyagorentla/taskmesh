@@ -96,6 +96,21 @@ public final class WorkerHeartbeatSnapshotFactory {
         return snapshot;
     }
 
+    void beginDrain() {
+
+        runtime.beginDrain();
+    }
+
+    boolean isDrainCompleted() {
+
+        return runtime.isDrainCompleted();
+    }
+
+    boolean tryCompleteDrain() {
+
+        return runtime.tryCompleteDrain();
+    }
+
     public synchronized long lastSequence() {
 
         return lastSequence;

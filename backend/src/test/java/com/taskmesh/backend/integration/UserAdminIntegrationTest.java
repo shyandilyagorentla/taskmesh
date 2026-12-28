@@ -373,4 +373,205 @@ class UserAdminIntegrationTest {
                 0
         ).andExpect(status().isNotFound());
     }
+
+    @Test
+    void shouldAuditAdministrativeAccountListingWithoutCopyingAccountContents()
+            throws Exception {
+
+        AppUser admin = createUser(UserRole.ADMIN);
+        AppUser viewer = createUser(UserRole.VIEWER);
+
+        String accessToken = token(admin);
+
+        mockMvc.perform(
+                get("/api/admin/users")
+                        .param("role", "VIEWER")
+                        .param("page", "0")
+                        .param("size", "1")
+                        .header(
+                                "Authorization",
+                                "Bearer " + accessToken
+                        )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].email")
+                        .value(viewer.getEmail()));
+
+        assertEquals(
+                1L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE actor_user_id = ?
+                          AND actor_type = 'USER'
+                          AND actor_identifier = ?
+                          AND action = 'USER_LIST_ACCESSED'
+                          AND resource_type = 'USER'
+                          AND resource_id IS NULL
+                          AND outcome = 'SUCCESS'
+                          AND previous_state IS NULL
+                          AND new_state IS NULL
+                          AND metadata =
+                              '{"returnedCount":1}'::jsonb
+                        """,
+                        Long.class,
+                        admin.getId(),
+                        "user:" + admin.getId()
+                )
+        );
+
+        String stored = jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(a)::text
+                FROM audit_logs a
+                WHERE actor_user_id = ?
+                  AND action = 'USER_LIST_ACCESSED'
+                """,
+                String.class,
+                admin.getId()
+        );
+
+        assertNotNull(stored);
+
+        assertFalse(stored.contains(accessToken));
+        assertFalse(stored.contains(viewer.getEmail()));
+        assertFalse(stored.contains(admin.getEmail()));
+        assertFalse(stored.contains(viewer.getPasswordHash()));
+        assertFalse(stored.contains(viewer.getFullName()));
+    }
+
+    @Test
+    void shouldAuditAdministrativeAccountDetailAccessWithoutSensitiveSnapshots()
+            throws Exception {
+
+        AppUser admin = createUser(UserRole.ADMIN);
+        AppUser target = createUser(UserRole.OPERATOR);
+
+        mockMvc.perform(
+                get("/api/admin/users/{id}", target.getId())
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(admin)
+                        )
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.email")
+                        .value(target.getEmail()));
+
+        assertEquals(
+                1L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE actor_user_id = ?
+                          AND actor_identifier = ?
+                          AND actor_type = 'USER'
+                          AND action = 'USER_DETAILS_ACCESSED'
+                          AND resource_type = 'USER'
+                          AND resource_id = ?
+                          AND outcome = 'SUCCESS'
+                          AND previous_state IS NULL
+                          AND new_state IS NULL
+                          AND metadata =
+                              '{"returnedCount":1}'::jsonb
+                        """,
+                        Long.class,
+                        admin.getId(),
+                        "user:" + admin.getId(),
+                        target.getId().toString()
+                )
+        );
+
+        String stored = jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(a)::text
+                FROM audit_logs a
+                WHERE actor_user_id = ?
+                  AND action = 'USER_DETAILS_ACCESSED'
+                """,
+                String.class,
+                admin.getId()
+        );
+
+        assertNotNull(stored);
+
+        assertFalse(stored.contains(target.getEmail()));
+        assertFalse(stored.contains(target.getPasswordHash()));
+        assertFalse(stored.contains(target.getFullName()));
+    }
+
+    @Test
+    void shouldNotCreateSuccessAuditForMissingAdministrativeAccount()
+            throws Exception {
+
+        AppUser admin = createUser(UserRole.ADMIN);
+
+        mockMvc.perform(
+                get("/api/admin/users/{id}", Long.MAX_VALUE)
+                        .header(
+                                "Authorization",
+                                "Bearer " + token(admin)
+                        )
+        ).andExpect(status().isNotFound());
+
+        assertEquals(
+                0L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE actor_user_id = ?
+                          AND action = 'USER_DETAILS_ACCESSED'
+                          AND outcome = 'SUCCESS'
+                        """,
+                        Long.class,
+                        admin.getId()
+                )
+        );
+    }
+
+    @Test
+    void shouldPreserveNoOpAccountUpdateWithoutDuplicateMutationAudit()
+            throws Exception {
+
+        AppUser admin = createUser(UserRole.ADMIN);
+        AppUser target = createUser(UserRole.OPERATOR);
+
+        long version = target.getVersion();
+
+        updateAccess(
+                token(admin),
+                target.getId(),
+                UserRole.OPERATOR,
+                true,
+                version
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(version));
+
+        assertEquals(
+                0L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE actor_user_id = ?
+                          AND action = 'USER_ACCESS_UPDATED'
+                          AND resource_id = ?
+                        """,
+                        Long.class,
+                        admin.getId(),
+                        target.getId().toString()
+                )
+        );
+
+        assertEquals(
+                version,
+                userRepository.findById(target.getId())
+                        .orElseThrow()
+                        .getVersion()
+        );
+    }
 }

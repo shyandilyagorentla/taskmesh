@@ -5,7 +5,7 @@ import com.taskmesh.backend.entity.JobExecution;
 
 import com.taskmesh.backend.event.LifecycleEventService;
 
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 
 import com.taskmesh.backend.execution
@@ -74,7 +74,7 @@ public class DistributedExecutionLeaseRecoveryService {
 
     private final JobExecutionRepository executions;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -84,7 +84,7 @@ public class DistributedExecutionLeaseRecoveryService {
             JdbcTemplate jdbc,
             EntityManager entityManager,
             JobExecutionRepository executions,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             LifecycleEventService lifecycleEvents,
             DistributedWorkerCapacityReleaseService capacityRelease
     ) {
@@ -97,8 +97,8 @@ public class DistributedExecutionLeaseRecoveryService {
         this.executions =
                 Objects.requireNonNull(executions);
 
-        this.audits =
-                Objects.requireNonNull(audits);
+        this.auditWriter =
+                Objects.requireNonNull(auditWriter);
 
         this.lifecycleEvents =
                 Objects.requireNonNull(lifecycleEvents);
@@ -745,7 +745,7 @@ public class DistributedExecutionLeaseRecoveryService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
     }
 
     private boolean lockOne(

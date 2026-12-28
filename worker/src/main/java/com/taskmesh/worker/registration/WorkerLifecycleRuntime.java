@@ -59,7 +59,7 @@ public final class WorkerLifecycleRuntime
             ApplicationArguments arguments
     ) {
 
-        if (stopping) {
+        if (stopping || offlineReported) {
             throw new IllegalStateException(
                     "Worker lifecycle is stopping"
             );
@@ -104,6 +104,10 @@ public final class WorkerLifecycleRuntime
         // itself as available once shutdown begins.
         online = false;
 
+        if (offlineReported) {
+            return;
+        }
+
         if (offlineNotificationSuppressed) {
 
             log.warn(
@@ -143,6 +147,64 @@ public final class WorkerLifecycleRuntime
                     startup.instanceId(),
                     exception.getClass().getSimpleName()
             );
+        }
+    }
+
+    /**
+     * Called only after graceful runtime drain.
+     *
+     * Backend rejection is retryable because durable
+     * result application or assignment cleanup may
+     * still be outstanding.
+     */
+    public synchronized boolean tryReportDrainedOffline() {
+
+        if (offlineReported) {
+            return true;
+        }
+
+        if (stopping
+                || !online
+                || offlineNotificationSuppressed
+                || !startup.isRegistered()) {
+
+            return false;
+        }
+
+        try {
+
+            client.offline(
+                    startup.request(),
+                    secret
+            );
+
+            offlineReported = true;
+
+            online = false;
+
+            log.info(
+                    "Worker graceful drain completed: workerId={}, instanceId={}",
+                    startup.request().workerId(),
+                    startup.instanceId()
+            );
+
+            return true;
+
+        } catch (RuntimeException exception) {
+
+            /*
+             * Do not mark the worker offline locally
+             * until the backend acknowledges retirement.
+             *
+             * The execution runtime remains drained.
+             */
+
+            log.debug(
+                    "Worker retirement not confirmed: errorType={}",
+                    exception.getClass().getSimpleName()
+            );
+
+            return false;
         }
     }
 

@@ -4,6 +4,22 @@ import tools.jackson.databind.json.JsonMapper;
 
 import jakarta.persistence.EntityManager;
 
+import com.taskmesh.common.execution.WorkerCancellationPoll;
+import com.taskmesh.backend.security.JwtService;
+
+import org.springframework.jdbc.core.ConnectionCallback;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+
+import java.sql.SQLException;
+
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+
 import com.taskmesh.common.execution.JobHandlerResult;
 
 import com.taskmesh.common.execution.HandlerExecutionOutcome;
@@ -13,6 +29,12 @@ import com.taskmesh.common.execution.WorkerExecutionResult;
 import com.taskmesh.backend.worker.WorkerRegistrationRequest;
 
 import com.taskmesh.backend.worker.WorkerLifecycleService;
+import com.taskmesh.backend.worker.WorkerDrainService;
+
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 
 import com.taskmesh.backend.entity.AppUser;
 import com.taskmesh.backend.entity.Job;
@@ -57,12 +79,27 @@ import static org.junit.jupiter.api.Assertions.*;
 @Transactional
 class DistributedExecutionClaimServiceTest {
 
+    private static final String CANCELLATION_API_WORKER =
+            "phase14-owned-cancellation-worker";
+
+    private static final String CANCELLATION_API_SECRET =
+            "c".repeat(64);
+
+
     private static final String NAMESPACE =
             "test-claim-" + UUID.randomUUID()
                     .toString().substring(0, 8);
 
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry registry) {
+
+        registry.add(
+                "taskmesh.worker.registration.credentials",
+                () -> CANCELLATION_API_WORKER
+                        + ":"
+                        + CANCELLATION_API_SECRET
+        );
+
 
         registry.add(
                 "taskmesh.worker.presence.enabled",
@@ -94,7 +131,23 @@ class DistributedExecutionClaimServiceTest {
     private DistributedExecutionClaimService claims;
 
     @Autowired
+    private WorkerCancellationService cancellationDelivery;
+
+    @Autowired
+    private WebApplicationContext cancellationApiContext;
+
+    @Autowired
+    private JwtService cancellationJwtService;
+
+
+    @Autowired
     private DistributedExecutionGrantService grants;
+
+    @Autowired
+    private WorkerDrainService administrativeDrain;
+
+    @Autowired
+    private jakarta.persistence.EntityManager entityManager;
 
     @Autowired
     private DistributedExecutionDiscoveryService discovery;
@@ -476,6 +529,546 @@ class DistributedExecutionClaimServiceTest {
         );
 
         assertUnclaimed(fixture, 2, 0L);
+    }
+
+
+
+    private WorkerDrainService.WorkerState drainOwnedWorker(
+            Fixture fixture
+    ) {
+
+        AppUser administrator = new AppUser();
+
+        administrator.setEmail(
+                UUID.randomUUID() + "@taskmesh.test"
+        );
+
+        administrator.setFullName(
+                "Drain Test User"
+        );
+
+        administrator.setPasswordHash(
+                "test-only-password-hash"
+        );
+
+        administrator.setRole(UserRole.ADMIN);
+
+        administrator.setEnabled(true);
+
+        administrator = users.saveAndFlush(
+                administrator
+        );
+
+        var previous =
+                SecurityContextHolder.getContext();
+
+        Jwt jwt = Jwt.withTokenValue(
+                        "worker-drain-ownership-test"
+                )
+                .header("alg", "none")
+                .subject(
+                        administrator.getId().toString()
+                )
+                .build();
+
+        var authentication =
+                new JwtAuthenticationToken(
+                        jwt,
+
+                        List.of(
+                                new SimpleGrantedAuthority(
+                                        "ROLE_ADMIN"
+                                )
+                        )
+                );
+
+        var context =
+                SecurityContextHolder.createEmptyContext();
+
+        context.setAuthentication(authentication);
+
+        SecurityContextHolder.setContext(context);
+
+        try {
+
+            long previousVersion =
+                    workerVersion(fixture);
+
+            int previousActiveJobs =
+                    activeJobs(fixture);
+
+            var state = administrativeDrain.drain(
+
+                    fixture.request().workerId(),
+
+                    new WorkerDrainService.DrainRequest(
+
+                            fixture.request()
+                                    .workerInstanceId(),
+
+                            previousVersion
+                    )
+            );
+
+            entityManager.flush();
+
+            assertEquals(
+                    WorkerStatus.DRAINING,
+                    state.status()
+            );
+
+            assertEquals(
+                    previousVersion + 1,
+                    state.version()
+            );
+
+            assertEquals(
+                    previousActiveJobs,
+                    state.activeJobs()
+            );
+
+            assertEquals(
+                    fixture.request()
+                            .workerInstanceId(),
+
+                    state.instanceId()
+            );
+
+            assertEquals(
+                    1L,
+
+                    jdbc.queryForObject(
+                            """
+                            SELECT COUNT(*)
+
+                            FROM audit_logs
+
+                            WHERE resource_type = 'WORKER'
+                              AND resource_id = ?
+                              AND action = 'WORKER_DRAINING'
+                              AND actor_type = 'USER'
+                              AND actor_user_id = ?
+                              AND outcome = 'SUCCESS'
+                            """,
+
+                            Long.class,
+
+                            Long.toString(
+                                    fixture.workerRegistryId()
+                            ),
+
+                            administrator.getId()
+                    )
+            );
+
+            return state;
+
+        } finally {
+
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    private String persistedDrainStatus(
+            Fixture fixture
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT status
+
+                FROM workers
+
+                WHERE id = ?
+                """,
+
+                String.class,
+
+                fixture.workerRegistryId()
+        );
+    }
+
+    @Test
+    void shouldPreserveExistingGrantAfterAdministrativeDrain() {
+
+        Fixture fixture = createClaimedFixture();
+
+        /*
+         * Synchronize fixture persistence before
+         * capturing the ownership baseline.
+         *
+         * Detach previously managed entities so
+         * later audit persistence cannot trigger
+         * unrelated fixture dirty checking.
+         */
+
+        entityManager.flush();
+        entityManager.clear();
+
+        var original = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        var beforeDrain =
+                cancellationSnapshot(fixture);
+
+        var drained = drainOwnedWorker(fixture);
+
+        var afterDrain =
+                cancellationSnapshot(fixture);
+
+        /*
+         * Only the worker registry record may
+         * change during administrative drain.
+         */
+
+        assertEquals(
+                beforeDrain.size(),
+                afterDrain.size()
+        );
+
+        for (int i = 0; i < beforeDrain.size(); i++) {
+
+            if (i == 3) {
+                continue;
+            }
+
+            assertEquals(
+                    beforeDrain.get(i),
+
+                    afterDrain.get(i),
+
+                    "Unexpected ownership mutation at " + i
+            );
+        }
+
+        var reconstructed = grants.findGrant(
+                fixture.request()
+        ).orElseThrow();
+
+        assertEquals(
+                original,
+                reconstructed
+        );
+
+        assertEquals(
+                original,
+
+                grants.findGrant(
+                        fixture.request()
+                ).orElseThrow()
+        );
+
+        assertEquals(
+                afterDrain,
+                cancellationSnapshot(fixture)
+        );
+
+        assertEquals(
+                drained.version(),
+                workerVersion(fixture)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+        assertEquals(1L, countAttempts(fixture));
+        assertEquals(1L, countLeases(fixture));
+
+        assertEquals(
+                "RUNNING",
+                executionStatus(fixture)
+        );
+
+        assertEquals(
+                "DRAINING",
+                persistedDrainStatus(fixture)
+        );
+    }
+
+    @Test
+    void shouldRejectNewClaimWhilePreservingDrainingWorkerOwnership() {
+
+        Fixture running = createClaimedFixture();
+
+        Fixture waiting =
+                createAdditionalWorkerExecution(
+                        running,
+                        1L
+                );
+
+        var originalGrant = grants.findGrant(
+                running.request()
+        ).orElseThrow();
+
+        /*
+         * This worker has capacity for two jobs
+         * but currently owns only one execution.
+         *
+         * Drain status, rather than exhausted
+         * capacity, must prevent the new claim.
+         */
+
+        assertEquals(1, activeJobs(running));
+
+        var state = drainOwnedWorker(running);
+
+        assertEquals(2, state.maxConcurrentJobs());
+
+        var runningBefore =
+                cancellationSnapshot(running);
+
+        var waitingBefore =
+                cancellationSnapshot(waiting);
+
+        assertTrue(
+                claims.claim(
+                        waiting.request()
+                ).isEmpty()
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        waiting.request()
+                ).isEmpty()
+        );
+
+        assertEquals(
+                originalGrant,
+
+                grants.findGrant(
+                        running.request()
+                ).orElseThrow()
+        );
+
+        assertEquals(
+                runningBefore,
+
+                cancellationSnapshot(running)
+        );
+
+        assertEquals(
+                waitingBefore,
+
+                cancellationSnapshot(waiting)
+        );
+
+        assertEquals(
+                "QUEUED",
+                executionStatus(waiting)
+        );
+
+        assertEquals(
+                0L,
+                countAttempts(waiting)
+        );
+
+        assertEquals(
+                0L,
+                countLeases(waiting)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+
+                        waiting.request()
+                                .assignmentEventId()
+                )
+        );
+
+        assertEquals(
+                1,
+                activeJobs(running)
+        );
+    }
+
+    @Test
+    void shouldFinalizeOwnedResultWhileWorkerIsDraining() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var drained = drainOwnedWorker(fixture);
+
+        assertEquals(
+                1,
+                drained.activeJobs()
+        );
+
+        var report =
+                receiveSuccessfulWorkerResult(
+                        fixture
+                );
+
+        var candidate =
+                findResultCandidate(
+                        report.reportId()
+                );
+
+        /*
+         * Receipt alone must not release capacity.
+         */
+
+        assertEquals(
+                1,
+                activeJobs(fixture)
+        );
+
+        assertEquals(
+                "RUNNING",
+                executionStatus(fixture)
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(
+                fixture,
+                candidate
+        );
+
+        assertEquals(
+                "DRAINING",
+                persistedDrainStatus(fixture)
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture)
+        );
+
+        assertEquals(
+                drained.version() + 1,
+
+                workerVersion(fixture)
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        var finalized =
+                cancellationSnapshot(fixture);
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+
+        assertEquals(
+                finalized,
+
+                cancellationSnapshot(fixture)
+        );
+    }
+
+    @Test
+    void shouldPreserveGrantFencingAndDeadlineWhileDraining() {
+
+        Fixture fixture = createClaimedFixture();
+
+        drainOwnedWorker(fixture);
+
+        var before =
+                cancellationSnapshot(fixture);
+
+        ClaimRequest staleInstance =
+                new ClaimRequest(
+
+                        fixture.request()
+                                .assignmentEventId(),
+
+                        fixture.request()
+                                .workerId(),
+
+                        UUID.randomUUID()
+                );
+
+        assertTrue(
+                grants.findGrant(
+                        staleInstance
+                ).isEmpty()
+        );
+
+        assertEquals(
+                before,
+
+                cancellationSnapshot(fixture)
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isPresent()
+        );
+
+        /*
+         * Expire the execution deadline but retain
+         * a valid lease using the existing fixture.
+         */
+
+        shiftOwnershipTime(
+                fixture,
+                310,
+                600
+        );
+
+        assertTrue(
+                Boolean.TRUE.equals(
+
+                        jdbc.queryForObject(
+                                """
+                                SELECT expires_at >
+                                    clock_timestamp()
+
+                                FROM execution_leases
+
+                                WHERE execution_id = ?
+                                """,
+
+                                Boolean.class,
+
+                                fixture.executionRowId()
+                        )
+                )
+        );
+
+        var expired =
+                cancellationSnapshot(fixture);
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+
+        assertEquals(
+                expired,
+
+                cancellationSnapshot(fixture)
+        );
+
+        assertEquals(
+                "DRAINING",
+                persistedDrainStatus(fixture)
+        );
+
+        assertEquals(
+                1,
+                activeJobs(fixture)
+        );
+
+        assertEquals(
+                1L,
+                countAttempts(fixture)
+        );
+
+        assertEquals(
+                1L,
+                countLeases(fixture)
+        );
     }
 
 
@@ -11476,6 +12069,674 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    private WorkerCancellationPoll.Response pollCancellation(
+            Fixture fixture
+    ) {
+
+        return cancellationDelivery.poll(
+                fixture.request().workerId(),
+                fixture.request().workerInstanceId()
+        );
+    }
+
+    private WorkerCancellationPoll.Command expectedCancellation(
+            Fixture fixture
+    ) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT a.id,
+                       a.fencing_token
+
+                FROM execution_attempts a
+
+                WHERE a.execution_id = ?
+
+                  AND a.status = 'RUNNING'
+                """,
+
+                (rs, rowNumber) ->
+                        new WorkerCancellationPoll.Command(
+                                fixture.executionId(),
+                                rs.getLong("id"),
+                                rs.getLong("fencing_token")
+                        ),
+
+                fixture.executionRowId()
+        );
+    }
+
+    private void assertCancellationDiscoverable(
+            Fixture fixture
+    ) {
+
+        assertEquals(
+                List.of(expectedCancellation(fixture)),
+                pollCancellation(fixture).commands()
+        );
+    }
+
+    private void assertCancellationNotDiscoverable(
+            Fixture fixture
+    ) {
+
+        assertTrue(
+                pollCancellation(fixture)
+                        .commands()
+                        .isEmpty()
+        );
+    }
+
+    private List<Object> cancellationSnapshot(
+            Fixture fixture
+    ) {
+
+        List<Object> snapshot = new ArrayList<>();
+
+        snapshot.add(jdbc.queryForMap(
+                "SELECT * FROM job_executions WHERE id = ?",
+                fixture.executionRowId()
+        ));
+
+        snapshot.add(jdbc.queryForList(
+                """
+                SELECT *
+                FROM execution_attempts
+                WHERE execution_id = ?
+                ORDER BY id
+                """,
+                fixture.executionRowId()
+        ));
+
+        snapshot.add(jdbc.queryForList(
+                """
+                SELECT *
+                FROM execution_leases
+                WHERE execution_id = ?
+                ORDER BY id
+                """,
+                fixture.executionRowId()
+        ));
+
+        snapshot.add(jdbc.queryForMap(
+                "SELECT * FROM workers WHERE id = ?",
+                fixture.workerRegistryId()
+        ));
+
+        snapshot.add(jdbc.queryForMap(
+                """
+                SELECT *
+                FROM execution_assignment_intents
+                WHERE event_id = ?
+                """,
+                fixture.request().assignmentEventId()
+        ));
+
+        snapshot.add(jdbc.queryForMap(
+                """
+                SELECT *
+                FROM worker_assignment_inbox
+                WHERE event_id = ?
+                """,
+                fixture.request().assignmentEventId()
+        ));
+
+        snapshot.add(jdbc.queryForList(
+                """
+                SELECT *
+                FROM audit_logs
+                WHERE resource_type = 'EXECUTION'
+                  AND resource_id = ?
+                ORDER BY id
+                """,
+                fixture.executionId().toString()
+        ));
+
+        snapshot.add(jdbc.queryForList(
+                """
+                SELECT *
+                FROM outbox_events
+                WHERE aggregate_id::text = ?
+                ORDER BY id
+                """,
+                fixture.executionId().toString()
+        ));
+
+        snapshot.add(jdbc.queryForList(
+                """
+                SELECT *
+                FROM worker_result_inbox
+                WHERE execution_row_id = ?
+                ORDER BY report_id
+                """,
+                fixture.executionRowId()
+        ));
+
+        return snapshot;
+    }
+
+    @Test
+    void shouldDeliverOwnedCancellationThroughAuthenticatedApi()
+            throws Exception {
+
+        Fixture fixture = createFixture(
+                CANCELLATION_API_WORKER
+        );
+
+        publish(fixture, true);
+
+        var claim = claims.claim(
+                fixture.request()
+        ).orElseThrow();
+
+        Long ownerId = jdbc.queryForObject(
+                """
+                SELECT created_by
+                FROM jobs
+                WHERE id = ?
+                """,
+                Long.class,
+                fixture.jobId()
+        );
+
+        assertNotNull(ownerId);
+
+        var owner = users.findById(ownerId)
+                .orElseThrow();
+
+        String token = cancellationJwtService
+                .issueAccessToken(owner)
+                .getTokenValue();
+
+        MockMvc mvc = MockMvcBuilders
+                .webAppContextSetup(cancellationApiContext)
+                .apply(springSecurity())
+                .build();
+
+        // A normal running execution must not receive
+        // cancellation commands.
+
+        assertCancellationNotDiscoverable(fixture);
+
+        // Request cancellation through the real user API.
+
+        mvc.perform(
+                post(
+                        "/api/executions/"
+                                + fixture.executionId()
+                                + "/cancel"
+                )
+                .header(
+                        "Authorization",
+                        "Bearer " + token
+                )
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                        """
+                        {"expectedVersion":%d}
+                        """.formatted(
+                                claim.executionVersion()
+                        )
+                )
+        ).andExpect(status().isOk());
+
+        assertEquals(
+                "CANCEL_REQUESTED",
+                executionStatus(fixture)
+        );
+
+        assertEquals(
+                Long.valueOf(
+                        claim.executionVersion() + 1
+                ),
+                jdbc.queryForObject(
+                        """
+                        SELECT version
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+                        Long.class,
+                        fixture.executionRowId()
+                )
+        );
+
+        var before = cancellationSnapshot(fixture);
+
+        // Exercise the authenticated worker endpoint twice.
+        // Polling must remain read-only and repeatable.
+
+        for (int iteration = 0; iteration < 2; iteration++) {
+
+            var response = mvc.perform(
+                    post(WorkerCancellationPoll.PATH)
+                            .param(
+                                    "workerInstanceId",
+                                    fixture.request()
+                                            .workerInstanceId()
+                                            .toString()
+                            )
+                            .header(
+                                    "X-TaskMesh-Worker-Id",
+                                    CANCELLATION_API_WORKER
+                            )
+                            .header(
+                                    "X-TaskMesh-Worker-Secret",
+                                    CANCELLATION_API_SECRET
+                            )
+            ).andExpect(
+                    status().isOk()
+            ).andReturn().getResponse();
+
+            var decoded = resultJsonMapper.readValue(
+                    response.getContentAsString(),
+                    WorkerCancellationPoll.Response.class
+            );
+
+            assertEquals(
+                    CANCELLATION_API_WORKER,
+                    decoded.workerId()
+            );
+
+            assertEquals(
+                    fixture.request().workerInstanceId(),
+                    decoded.workerInstanceId()
+            );
+
+            assertEquals(
+                    List.of(
+                            new WorkerCancellationPoll.Command(
+                                    fixture.executionId(),
+                                    claim.attempt().attemptRowId(),
+                                    claim.attempt().fencingToken()
+                            )
+                    ),
+                    decoded.commands()
+            );
+        }
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                "CANCEL_REQUESTED",
+                executionStatus(fixture)
+        );
+    }
+
+    @Test
+    void shouldNotDeliverCancellationForNormalRunningExecution() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var before = cancellationSnapshot(fixture);
+
+        assertCancellationNotDiscoverable(fixture);
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+    }
+
+    @Test
+    void shouldNotDeliverForeignWorkerCancellation() {
+
+        Fixture owner = createClaimedFixture();
+
+        Fixture other = createClaimedFixture();
+
+        requestResultCancellation(owner);
+
+        assertCancellationDiscoverable(owner);
+
+        assertCancellationNotDiscoverable(other);
+
+        assertThrows(
+                WorkerCancellationService
+                        .StaleWorkerException.class,
+
+                () -> cancellationDelivery.poll(
+                        other.request().workerId(),
+                        owner.request().workerInstanceId()
+                )
+        );
+    }
+
+    @Test
+    void shouldNotDeliverCancellationToReplacementInstance() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        UUID replacement = UUID.randomUUID();
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE workers
+                        SET instance_id = ?,
+                            version = version + 1
+                        WHERE id = ?
+                        """,
+                        replacement,
+                        fixture.workerRegistryId()
+                )
+        );
+
+        assertThrows(
+                WorkerCancellationService
+                        .StaleWorkerException.class,
+
+                () -> pollCancellation(fixture)
+        );
+
+        assertTrue(
+                cancellationDelivery.poll(
+                        fixture.request().workerId(),
+                        replacement
+                ).commands().isEmpty()
+        );
+    }
+
+    @Test
+    void shouldNotDeliverCancellationForExpiredLease() {
+
+        Fixture fixture = createClaimedFixture();
+
+        shiftOwnershipTime(fixture, 400, 330);
+
+        requestResultCancellation(fixture);
+
+        assertEquals(
+                Boolean.TRUE,
+                jdbc.queryForObject(
+                        """
+                        SELECT expires_at <= clock_timestamp()
+                        FROM execution_leases
+                        WHERE execution_id = ?
+                        """,
+                        Boolean.class,
+                        fixture.executionRowId()
+                )
+        );
+
+        var before = cancellationSnapshot(fixture);
+
+        assertCancellationNotDiscoverable(fixture);
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+    }
+
+    @Test
+    void shouldNotDeliverCancellationForRevokedLease() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE execution_leases
+                        SET status = 'REVOKED',
+                            released_at = clock_timestamp(),
+                            release_reason = 'CONTROLLED_TEST_REVOCATION'
+                        WHERE execution_id = ?
+                        """,
+                        fixture.executionRowId()
+                )
+        );
+
+        var before = cancellationSnapshot(fixture);
+
+        assertCancellationNotDiscoverable(fixture);
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+    }
+
+    @Test
+    void shouldRejectCancellationWithUnexpectedExecutionVersion() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE job_executions
+                        SET version = version + 1
+                        WHERE id = ?
+                        """,
+                        fixture.executionRowId()
+                )
+        );
+
+        assertCancellationNotDiscoverable(fixture);
+    }
+
+    @Test
+    void shouldRejectCancellationWithObsoleteAssignmentReceipt() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE worker_assignment_inbox
+                        SET status = 'OBSOLETE',
+                            obsolete_reason = 'CONTROLLED_TEST'
+                        WHERE event_id = ?
+                        """,
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertCancellationNotDiscoverable(fixture);
+    }
+
+    @Test
+    void shouldRejectCancellationWithoutClaimedAssignmentIntent() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE execution_assignment_intents
+                        SET status = 'OPEN',
+                            closed_at = NULL,
+                            close_reason = NULL,
+                            version = version + 1
+                        WHERE event_id = ?
+                        """,
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertCancellationNotDiscoverable(fixture);
+    }
+
+    @Test
+    void shouldDeliverOwnedCancellationWhileWorkerIsDraining() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertEquals(
+                1,
+                jdbc.update(
+                        """
+                        UPDATE workers
+                        SET status = 'DRAINING',
+                            version = version + 1
+                        WHERE id = ?
+                        """,
+                        fixture.workerRegistryId()
+                )
+        );
+
+        var before = cancellationSnapshot(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+    }
+
+    @Test
+    void shouldStopDeliveringAfterAuthorizedCancellationFinalization() {
+
+        Fixture fixture = createClaimedFixture();
+
+        // Establish an authorized durable result before
+        // requesting cancellation.
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        assertEquals(1, activeJobs(fixture));
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "CANCELLED",
+                "CANCELLED",
+                "CANCELLED",
+                "EXECUTION_CANCELLED",
+                2L
+        );
+
+        assertEquals(
+                "CANCELLED",
+                executionStatus(fixture)
+        );
+
+        assertEquals(0, activeJobs(fixture));
+
+        assertCancellationNotDiscoverable(fixture);
+    }
+
+    @Test
+    void shouldPreventMismatchedCancellationFencingIdentity() {
+
+        Fixture fixture = createClaimedFixture();
+
+        requestResultCancellation(fixture);
+
+        assertCancellationDiscoverable(fixture);
+
+        var before = cancellationSnapshot(fixture);
+
+        jdbc.execute(
+                (ConnectionCallback<Void>) connection -> {
+
+                    assertFalse(connection.getAutoCommit());
+
+                    var savepoint =
+                            connection.setSavepoint();
+
+                    try {
+
+                        try (var statement =
+                                connection.prepareStatement(
+                                        """
+                                        UPDATE execution_leases
+
+                                        SET fencing_token =
+                                                fencing_token + 1
+
+                                        WHERE execution_id = ?
+                                        """
+                                )) {
+
+                            statement.setLong(
+                                    1,
+                                    fixture.executionRowId()
+                            );
+
+                            SQLException rejected =
+                                    assertThrows(
+                                            SQLException.class,
+                                            statement::executeUpdate
+                                    );
+
+                            // PostgreSQL foreign-key violation.
+                            assertEquals(
+                                    "23503",
+                                    rejected.getSQLState()
+                            );
+                        }
+
+                    } finally {
+
+                        // PostgreSQL requires rollback to the
+                        // savepoint after a constraint violation.
+                        connection.rollback(savepoint);
+
+                        connection.releaseSavepoint(savepoint);
+                    }
+
+                    return null;
+                }
+        );
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+
+        assertCancellationDiscoverable(fixture);
+    }
+
+
     private Fixture createClaimedFixture() {
 
         Fixture fixture = createFixture();
@@ -11578,6 +12839,13 @@ class DistributedExecutionClaimServiceTest {
 
     private Fixture createFixture() {
 
+        return createFixture(
+                "claim-coordinator-" + UUID.randomUUID()
+        );
+    }
+
+    private Fixture createFixture(String workerId) {
+
         AppUser actor = new AppUser();
 
         actor.setEmail(
@@ -11608,9 +12876,6 @@ class DistributedExecutionClaimServiceTest {
         job.setRetryDelaySeconds(10);
 
         job = jobs.saveAndFlush(job);
-
-        String workerId =
-                "claim-coordinator-" + UUID.randomUUID();
 
         UUID instanceId = UUID.randomUUID();
 
@@ -12103,6 +13368,211 @@ class DistributedExecutionClaimServiceTest {
 
     @Autowired
     private EntityManager retirementEntityManager;
+
+
+    private void assertDrainingRetirementRejected(
+            Fixture fixture
+    ) {
+
+        retirementEntityManager.flush();
+
+        retirementEntityManager.clear();
+
+        var before = cancellationSnapshot(fixture);
+
+        assertThrows(
+                WorkerLifecycleService
+                        .LifecycleConflictException.class,
+
+                () -> retirementLifecycle.offline(
+                        fixture.request().workerId(),
+                        fixture.request().workerInstanceId()
+                )
+        );
+
+        assertEquals(
+                before,
+                cancellationSnapshot(fixture)
+        );
+
+        assertEquals(
+                "DRAINING",
+                persistedDrainStatus(fixture)
+        );
+    }
+
+    @Test
+    void shouldBlockDrainingRetirementWithOpenIntent() {
+
+        Fixture fixture = createFixture();
+
+        drainOwnedWorker(fixture);
+
+        assertEquals(
+                0,
+                activeJobs(fixture)
+        );
+
+        assertEquals(
+                "OPEN",
+
+                AssignmentIntentTestFixtures.status(
+                        jdbc,
+                        fixture.request().assignmentEventId()
+                )
+        );
+
+        assertDrainingRetirementRejected(fixture);
+    }
+
+    @Test
+    void shouldBlockDrainingRetirementWithRunningOwnership() {
+
+        Fixture fixture = createClaimedFixture();
+
+        drainOwnedWorker(fixture);
+
+        assertEquals(
+                1,
+                activeJobs(fixture)
+        );
+
+        assertDrainingRetirementRejected(fixture);
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isPresent()
+        );
+    }
+
+    @Test
+    void shouldBlockDrainingRetirementWithPendingResult() {
+
+        Fixture fixture = createClaimedFixture();
+
+        drainOwnedWorker(fixture);
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        assertEquals(
+                "PENDING",
+
+                jdbc.queryForObject(
+                        """
+                        SELECT status
+                        FROM worker_result_inbox
+                        WHERE report_id = ?
+                        """,
+                        String.class,
+                        report.reportId()
+                )
+        );
+
+        assertDrainingRetirementRejected(fixture);
+    }
+
+    @Test
+    void shouldRetireDrainingWorkerAfterResultApplication() {
+
+        Fixture fixture = createClaimedFixture();
+
+        drainOwnedWorker(fixture);
+
+        var report =
+                receiveSuccessfulWorkerResult(fixture);
+
+        var candidate =
+                findResultCandidate(report.reportId());
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertSuccessfullyApplied(
+                fixture,
+                candidate
+        );
+
+        retirementEntityManager.flush();
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+                "DRAINING",
+                persistedDrainStatus(fixture)
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture)
+        );
+
+        long originalVersion =
+                workerVersion(fixture);
+
+        var before =
+                cancellationSnapshot(fixture);
+
+        var response = retirementLifecycle.offline(
+                fixture.request().workerId(),
+                fixture.request().workerInstanceId()
+        );
+
+        assertEquals(
+                WorkerStatus.OFFLINE,
+                response.status()
+        );
+
+        retirementEntityManager.clear();
+
+        assertEquals(
+                "OFFLINE",
+                persistedDrainStatus(fixture)
+        );
+
+        assertEquals(
+                originalVersion + 1,
+                workerVersion(fixture)
+        );
+
+        var after =
+                cancellationSnapshot(fixture);
+
+        assertEquals(
+                before.size(),
+                after.size()
+        );
+
+        for (int i = 0; i < before.size(); i++) {
+
+            // Only the worker registry may change.
+            if (i != 3) {
+
+                assertEquals(
+                        before.get(i),
+                        after.get(i)
+                );
+            }
+        }
+
+        retirementLifecycle.offline(
+                fixture.request().workerId(),
+                fixture.request().workerInstanceId()
+        );
+
+        assertEquals(
+                after,
+                cancellationSnapshot(fixture)
+        );
+
+        assertTrue(
+                grants.findGrant(
+                        fixture.request()
+                ).isEmpty()
+        );
+    }
 
     @Test
     void shouldBlockRetirementWithOpenAssignment() {
@@ -14484,4 +15954,184 @@ class DistributedExecutionClaimServiceTest {
         );
     }
 
+
+    @Test
+    void shouldPreserveDistributedOwnershipAuditIdentityAfterSanitization() {
+
+        Fixture fixture = createFixture();
+
+        publish(fixture, true);
+
+        var claim = claims.claim(
+                fixture.request()
+        ).orElseThrow();
+
+        assertClaimed(fixture);
+
+        assertEquals(
+                1L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE resource_type = 'EXECUTION'
+                          AND resource_id = ?
+                          AND action = 'EXECUTION_STARTED'
+                          AND actor_type = 'SYSTEM'
+                          AND actor_identifier =
+                              'taskmesh-distributed-executor'
+                          AND outcome = 'SUCCESS'
+                          AND new_state ->> 'status' = 'RUNNING'
+                          AND metadata ->> 'workerId' = ?
+                          AND metadata ->> 'workerInstanceId' = ?
+                          AND metadata ->> 'assignmentEventId' = ?
+                          AND metadata ->> 'attemptId' = ?
+                          AND metadata ->> 'attemptNumber' = '1'
+                          AND metadata ->> 'leaseId' = ?
+                          AND jsonb_typeof(
+                              metadata -> 'fencingToken'
+                          ) = 'number'
+                          AND (metadata ->> 'fencingToken')::bigint = ?
+                        """,
+                        Long.class,
+
+                        fixture.executionId().toString(),
+
+                        fixture.request().workerId(),
+
+                        fixture.request()
+                                .workerInstanceId().toString(),
+
+                        fixture.request()
+                                .assignmentEventId().toString(),
+
+                        String.valueOf(
+                                claim.attempt().attemptRowId()
+                        ),
+
+                        claim.lease().leaseId().toString(),
+
+                        claim.attempt().fencingToken()
+                )
+        );
+
+        assertEquals(
+                "RUNNING",
+                executionStatus(fixture)
+        );
+
+        assertEquals(1, activeJobs(fixture));
+    }
+
+    @Test
+    void shouldRedactDistributedFailureMessageWithoutChangingExecutionOutcome() {
+
+        Fixture fixture = createClaimedFixture();
+
+        var candidate = receiveFailureCandidate(
+                fixture,
+                "TRANSIENT_FAILURE"
+        );
+
+        assertTrue(
+                resultApplication.apply(candidate)
+        );
+
+        assertNonSuccessfulResultApplied(
+                fixture,
+                candidate,
+                "FAILED",
+                "FAILED",
+                "TRANSIENT_FAILURE",
+                "EXECUTION_FAILED",
+                1L
+        );
+
+        String executionError =
+                jdbc.queryForObject(
+                        """
+                        SELECT error_message
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+                        String.class,
+                        fixture.executionRowId()
+                );
+
+        assertNotNull(executionError);
+
+        assertTrue(
+                executionError.startsWith(
+                        "TRANSIENT_FAILURE:"
+                )
+        );
+
+        assertNotEquals(
+                "[REDACTED]",
+                executionError
+        );
+
+        assertEquals(
+                1L,
+                jdbc.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE resource_type = 'EXECUTION'
+                          AND resource_id = ?
+                          AND action = 'EXECUTION_FAILED'
+                          AND actor_identifier =
+                              'taskmesh-distributed-result-applier'
+                          AND outcome = 'FAILURE'
+                          AND new_state ->> 'status' = 'FAILED'
+                          AND new_state ->> 'errorMessage' =
+                              '[REDACTED]'
+                          AND metadata ->> 'errorCode' =
+                              'TRANSIENT_FAILURE'
+                          AND metadata ->> 'retryPending' = 'true'
+                          AND jsonb_typeof(
+                              metadata -> 'fencingToken'
+                          ) = 'number'
+                        """,
+                        Long.class,
+                        fixture.executionId().toString()
+                )
+        );
+
+        String auditRow = jdbc.queryForObject(
+                """
+                SELECT to_jsonb(a)::text
+                FROM audit_logs a
+                WHERE resource_type = 'EXECUTION'
+                  AND resource_id = ?
+                  AND action = 'EXECUTION_FAILED'
+                """,
+                String.class,
+                fixture.executionId().toString()
+        );
+
+        assertNotNull(auditRow);
+
+        assertFalse(
+                auditRow.contains(executionError),
+                "Raw execution error reached the audit record"
+        );
+
+        assertFalse(
+                auditRow.contains(
+                        "Controlled worker outcome test"
+                ),
+                "Raw worker failure details reached the audit record"
+        );
+
+        assertEquals(
+                0,
+                activeJobs(fixture)
+        );
+
+        assertFalse(
+                resultApplication.apply(candidate)
+        );
+    }
 }

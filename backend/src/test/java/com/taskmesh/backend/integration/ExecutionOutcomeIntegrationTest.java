@@ -716,4 +716,93 @@ class ExecutionOutcomeIntegrationTest
                 )
         );
     }
+
+    @Test
+    void shouldKeepConfidentialExecutionResultOutOfOperationalAudit() {
+
+        var claim = createClaim(2);
+
+        String hidden =
+                "synthetic-result-909-" + UUID.randomUUID();
+
+        var outcome = HandlerExecutionOutcome.success(
+                JobHandlerResult.success(
+                        Map.of(
+                                "processed", true,
+                                "secret", hidden
+                        )
+                )
+        );
+
+        assertEquals(
+                ExecutionOutcomeService.Result.APPLIED,
+                complete(claim, outcome)
+        );
+
+        JobExecution persisted = reload(claim);
+
+        assertEquals(
+                ExecutionStatus.SUCCEEDED,
+                persisted.getStatus()
+        );
+
+        Map<?, ?> result =
+                (Map<?, ?>) persisted.getResultPayload();
+
+        /*
+         * Sanitization is an audit-boundary policy,
+         * not a mutation of the actual execution result.
+         */
+        assertEquals(hidden, result.get("secret"));
+        assertEquals(true, result.get("processed"));
+
+        assertEquals(
+                1L,
+                auditCount(
+                        claim,
+                        "EXECUTION_SUCCEEDED"
+                )
+        );
+
+        assertEquals(
+                1L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE resource_type = 'EXECUTION'
+                          AND resource_id = ?
+                          AND action = 'EXECUTION_SUCCEEDED'
+                          AND outcome = 'SUCCESS'
+                          AND new_state ->> 'status' = 'SUCCEEDED'
+                          AND new_state ->> 'hasResult' = 'true'
+                          AND metadata ->> 'resultRejected' = 'false'
+                          AND NOT jsonb_exists(new_state, 'result')
+                          AND NOT jsonb_exists(new_state, 'resultPayload')
+                          AND NOT jsonb_exists(metadata, 'payload')
+                        """,
+                        Long.class,
+                        claim.executionId().toString()
+                )
+        );
+
+        String auditRow = jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(a)::text
+                FROM audit_logs a
+                WHERE resource_type = 'EXECUTION'
+                  AND resource_id = ?
+                  AND action = 'EXECUTION_SUCCEEDED'
+                """,
+                String.class,
+                claim.executionId().toString()
+        );
+
+        assertNotNull(auditRow);
+
+        assertFalse(
+                auditRow.contains(hidden),
+                "Confidential result content reached the audit record"
+        );
+    }
 }

@@ -221,7 +221,8 @@ public class WorkerLifecycleService {
         }
 
         if (worker.status() != WorkerStatus.REGISTERING
-                && worker.status() != WorkerStatus.ONLINE) {
+                && worker.status() != WorkerStatus.ONLINE
+                && worker.status() != WorkerStatus.DRAINING) {
 
             throw new LifecycleConflictException();
         }
@@ -244,7 +245,9 @@ public class WorkerLifecycleService {
                 WHERE id = ?
                   AND instance_id = ?
                   AND active_jobs = 0
-                  AND status IN ('REGISTERING', 'ONLINE')
+                  AND status IN (
+                      'REGISTERING', 'ONLINE', 'DRAINING'
+                  )
                 """,
                 worker.id(),
                 instanceId

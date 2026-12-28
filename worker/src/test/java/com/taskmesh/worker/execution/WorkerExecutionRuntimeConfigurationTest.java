@@ -134,4 +134,54 @@ class WorkerExecutionRuntimeConfigurationTest {
                     );
                 });
     }
+
+    @Test
+    void shouldEnableConfiguredDiagnosticRuntimeExplicitly() {
+
+        runner()
+                .withPropertyValues(
+                        "taskmesh.worker.results.enabled=true",
+                        "taskmesh.worker.logs.enabled=true",
+                        "taskmesh.worker.logs.capacity=4",
+                        "taskmesh.worker.logs.max-attempts=3",
+                        "taskmesh.worker.logs.retry-interval-ms=100",
+                        "taskmesh.worker.registration.secret="
+                                + "a".repeat(64)
+                )
+                .run(context -> {
+
+                    assertNull(context.getStartupFailure());
+
+                    var runtime = context.getBean(
+                            WorkerExecutionRuntime.class
+                    );
+
+                    var snapshot = runtime
+                            .diagnosticSnapshot()
+                            .orElseThrow();
+
+                    assertEquals(4, snapshot.capacity());
+
+                    assertTrue(snapshot.empty());
+
+                    assertEquals(0L, snapshot.droppedBatches());
+                });
+    }
+
+    @Test
+    void shouldRejectInvalidEnabledDiagnosticConfiguration() {
+
+        runner()
+                .withPropertyValues(
+                        "taskmesh.worker.results.enabled=true",
+                        "taskmesh.worker.logs.enabled=true",
+                        "taskmesh.worker.logs.capacity=0",
+                        "taskmesh.worker.registration.secret="
+                                + "a".repeat(64)
+                )
+                .run(context -> {
+
+                    assertNotNull(context.getStartupFailure());
+                });
+    }
 }

@@ -5,6 +5,11 @@ import com.taskmesh.backend.repository.AppUserRepository;
 import com.taskmesh.common.domain.UserRole;
 import com.taskmesh.backend.security.SecurityAuditService;
 
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityNotFoundException;
+import jakarta.persistence.LockModeType;
+import jakarta.persistence.PersistenceContext;
+
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -13,8 +18,11 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -33,6 +41,9 @@ public class UserAdminService {
 
     private final SecurityAuditService auditService;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
     public UserAdminService(
             AppUserRepository userRepository,
             JdbcTemplate jdbcTemplate,
@@ -44,7 +55,7 @@ public class UserAdminService {
         this.auditService = auditService;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public UserPageResponse listUsers(
             UserRole role,
             Boolean enabled,
@@ -60,6 +71,8 @@ public class UserAdminService {
                     "Invalid pagination parameters"
             );
         }
+
+        long actorId = requireCurrentAdministratorForRead();
 
         PageRequest pageable = PageRequest.of(
                 page,
@@ -97,7 +110,7 @@ public class UserAdminService {
             users = userRepository.findAll(pageable);
         }
 
-        return new UserPageResponse(
+        UserPageResponse response = new UserPageResponse(
                 users.getContent()
                         .stream()
                         .map(UserAdminService::toResponse)
@@ -109,22 +122,62 @@ public class UserAdminService {
                 users.isFirst(),
                 users.isLast()
         );
+
+        auditService.recordAccountRead(
+                actorId,
+                null,
+                users.getNumberOfElements()
+        );
+
+        return response;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public UserDetailsResponse getUser(
             Long userId
     ) {
 
-        return toResponse(findUser(userId));
+        long actorId = requireCurrentAdministratorForRead();
+
+        AppUser target = findUser(userId);
+
+        UserDetailsResponse response = toResponse(target);
+
+        auditService.recordAccountRead(
+                actorId,
+                target.getId(),
+                1
+        );
+
+        return response;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public UserDetailsResponse updateAccess(
             Long actorId,
             Long targetId,
             UpdateAccessRequest request
     ) {
+
+        /*
+         * Never trust a caller-supplied actor identity
+         * without binding it to the authenticated JWT.
+         */
+        requireAuthenticatedActor(actorId);
+
+        if (targetId == null
+                || targetId <= 0
+                || request == null
+                || request.role() == null
+                || request.enabled() == null
+                || request.expectedVersion() == null
+                || request.expectedVersion() < 0) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Invalid account access request"
+            );
+        }
 
         // Serialize account administration writes.
         // The lock is released when the transaction ends.
@@ -139,18 +192,44 @@ public class UserAdminService {
         // acquiring the database lock.
         AppUser actor = userRepository
                 .findById(actorId)
-                .filter(AppUser::isEnabled)
-                .filter(user ->
-                        user.getRole() == UserRole.ADMIN
-                )
                 .orElseThrow(
-                        () -> new ResponseStatusException(
-                                HttpStatus.FORBIDDEN,
-                                "Administrator access required"
-                        )
+                        UserAdminService::administratorRequired
                 );
 
+        try {
+
+            entityManager.refresh(
+                    actor,
+                    LockModeType.PESSIMISTIC_READ
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw administratorRequired();
+        }
+
+        if (!actor.isEnabled()
+                || actor.getRole() != UserRole.ADMIN) {
+
+            throw administratorRequired();
+        }
+
         AppUser target = findUser(targetId);
+
+        try {
+
+            entityManager.refresh(
+                    target,
+                    LockModeType.PESSIMISTIC_WRITE
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "User not found"
+            );
+        }
 
         if (!Objects.equals(
                 target.getVersion(),
@@ -210,6 +289,120 @@ public class UserAdminService {
         );
 
         return toResponse(updated);
+    }
+
+
+    /**
+     * Revalidate the authenticated administrator using
+     * current database state rather than cached entity
+     * state or an earlier JWT authority decision.
+     *
+     * The shared account-row lock serializes this
+     * authorization decision with account access changes.
+     */
+    private long requireCurrentAdministratorForRead() {
+
+        var authentication =
+                SecurityContextHolder.getContext()
+                        .getAuthentication();
+
+        if (!(authentication
+                instanceof JwtAuthenticationToken jwt)
+
+                || !jwt.isAuthenticated()) {
+
+            throw administratorRequired();
+        }
+
+        final long actorId;
+
+        try {
+
+            actorId = Long.parseLong(
+                    jwt.getToken().getSubject()
+            );
+
+        } catch (NumberFormatException exception) {
+
+            throw administratorRequired();
+        }
+
+        if (actorId <= 0) {
+
+            throw administratorRequired();
+        }
+
+        var roles = jdbcTemplate.query(
+                """
+                SELECT role, enabled
+                FROM app_users
+                WHERE id = ?
+                FOR SHARE
+                """,
+
+                (rs, rowNumber) ->
+                        rs.getBoolean("enabled")
+
+                        && "ADMIN".equals(
+                                rs.getString("role")
+                        ),
+
+                actorId
+        );
+
+        if (roles.size() != 1
+
+                || !Boolean.TRUE.equals(roles.getFirst())) {
+
+            throw administratorRequired();
+        }
+
+        return actorId;
+    }
+
+    private static void requireAuthenticatedActor(
+            Long actorId
+    ) {
+
+        var authentication =
+                SecurityContextHolder.getContext()
+                        .getAuthentication();
+
+        if (!(authentication
+                instanceof JwtAuthenticationToken jwt)
+                || !jwt.isAuthenticated()) {
+
+            throw administratorRequired();
+        }
+
+        final long authenticatedId;
+
+        try {
+
+            authenticatedId = Long.parseLong(
+                    jwt.getToken().getSubject()
+            );
+
+        } catch (NumberFormatException exception) {
+
+            throw administratorRequired();
+        }
+
+        if (authenticatedId <= 0
+                || actorId == null
+                || authenticatedId != actorId.longValue()) {
+
+            throw administratorRequired();
+        }
+    }
+
+    private static ResponseStatusException
+            administratorRequired() {
+
+        return new ResponseStatusException(
+                HttpStatus.FORBIDDEN,
+                "Administrator access required"
+        );
     }
 
     private AppUser findUser(Long userId) {

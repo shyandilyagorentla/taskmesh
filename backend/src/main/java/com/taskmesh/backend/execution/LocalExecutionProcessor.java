@@ -8,8 +8,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
+
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @Service
 public class LocalExecutionProcessor {
@@ -25,6 +33,7 @@ public class LocalExecutionProcessor {
         NO_CAPACITY,
         APPLIED,
         STALE_OR_MISSING,
+        HANDLER_STOP_PENDING,
         PERSISTENCE_PENDING
     }
 
@@ -34,10 +43,15 @@ public class LocalExecutionProcessor {
 
     private final ExecutionOutcomeService outcomeService;
 
+    private final LocalCancellationMonitor cancellationMonitor;
+
+    private final LocalExecutionLogRecorder logRecorder;
+
     private record PendingOutcome(
             ExecutionLifecycleService.ClaimedExecution claim,
             HandlerExecutionOutcome outcome,
-            Instant finishedAt
+            Instant finishedAt,
+            CompletableFuture<Instant> handlerReleasedAt
     ) {
     }
 
@@ -49,9 +63,48 @@ public class LocalExecutionProcessor {
             ExecutionOutcomeService outcomeService
     ) {
 
+        this(
+                queueService,
+                handlerExecutor,
+                outcomeService,
+                null
+        );
+    }
+
+    public LocalExecutionProcessor(
+            ExecutionQueueService queueService,
+            LocalHandlerExecutor handlerExecutor,
+            ExecutionOutcomeService outcomeService,
+            LocalCancellationMonitor cancellationMonitor
+    ) {
+
+        this(
+                queueService,
+                handlerExecutor,
+                outcomeService,
+                cancellationMonitor,
+                null
+        );
+    }
+
+    @Autowired
+    public LocalExecutionProcessor(
+            ExecutionQueueService queueService,
+            LocalHandlerExecutor handlerExecutor,
+            ExecutionOutcomeService outcomeService,
+            LocalCancellationMonitor cancellationMonitor,
+            LocalExecutionLogRecorder logRecorder
+    ) {
+
         this.queueService = queueService;
+
         this.handlerExecutor = handlerExecutor;
+
         this.outcomeService = outcomeService;
+
+        this.cancellationMonitor = cancellationMonitor;
+
+        this.logRecorder = logRecorder;
     }
 
     public synchronized Result processNext(int batchSize) {
@@ -100,6 +153,14 @@ public class LocalExecutionProcessor {
 
             var claim = claimed.orElseThrow();
 
+            if (logRecorder != null) {
+
+                recordDiagnostic(
+                        claim,
+                        () -> logRecorder.recordStarted(claim)
+                );
+            }
+
             HandlerExecutionOutcome outcome;
 
             try {
@@ -109,10 +170,24 @@ public class LocalExecutionProcessor {
                                 claim
                         );
 
-                outcome = handlerExecutor.runReserved(
-                        context,
-                        reservation
-                );
+                try (
+                        LocalCancellationMonitor.Registration
+                                registration =
+                                cancellationMonitor == null
+
+                                ? () -> {}
+
+                                : cancellationMonitor.track(
+                                        claim,
+                                        context.control()
+                                )
+                ) {
+
+                    outcome = handlerExecutor.runReserved(
+                            context,
+                            reservation
+                    );
+                }
 
             } catch (IllegalArgumentException exception) {
 
@@ -131,10 +206,23 @@ public class LocalExecutionProcessor {
                 finishedAt = claim.startedAt();
             }
 
+            /*
+             * Closing an unused reservation releases
+             * it immediately. A submitted reservation
+             * remains occupied until the actual handler
+             * thread exits.
+             */
+            reservation.close();
+
+            var releasedAt = reservation.released()
+                    .thenApply(ignored -> Instant.now())
+                    .toCompletableFuture();
+
             pending = new PendingOutcome(
                     claim,
                     outcome,
-                    finishedAt
+                    finishedAt,
+                    releasedAt
             );
 
             return persistPending();
@@ -145,6 +233,49 @@ public class LocalExecutionProcessor {
 
         PendingOutcome current = pending;
 
+        Instant releasedAt;
+
+        try {
+
+            releasedAt = current.handlerReleasedAt()
+                    .get(
+                            100,
+                            TimeUnit.MILLISECONDS
+                    );
+
+        } catch (TimeoutException exception) {
+
+            /*
+             * Do not persist a terminal outcome or
+             * claim more work while the previous
+             * handler is still executing.
+             */
+            return Result.HANDLER_STOP_PENDING;
+
+        } catch (InterruptedException exception) {
+
+            Thread.currentThread().interrupt();
+
+            return Result.HANDLER_STOP_PENDING;
+
+        } catch (ExecutionException exception) {
+
+            log.error(
+                    "Handler release confirmation failed: errorType={}",
+                    exception.getClass().getSimpleName()
+            );
+
+            return Result.HANDLER_STOP_PENDING;
+        }
+
+        Instant finishedAt = releasedAt.isAfter(
+                current.finishedAt()
+        )
+
+                ? releasedAt
+
+                : current.finishedAt();
+
         ExecutionOutcomeService.Result result;
 
         try {
@@ -152,7 +283,7 @@ public class LocalExecutionProcessor {
             result = outcomeService.complete(
                     current.claim(),
                     current.outcome(),
-                    current.finishedAt()
+                    finishedAt
             );
 
         } catch (RuntimeException exception) {
@@ -171,6 +302,18 @@ public class LocalExecutionProcessor {
         if (result ==
                 ExecutionOutcomeService.Result.APPLIED) {
 
+            if (logRecorder != null) {
+
+                recordDiagnostic(
+                        current.claim(),
+                        () -> logRecorder.recordCommittedOutcome(
+                                current.claim(),
+                                current.outcome(),
+                                finishedAt
+                        )
+                );
+            }
+
             log.info(
                     "Execution outcome committed: executionId={}",
                     current.claim().executionId()
@@ -185,5 +328,46 @@ public class LocalExecutionProcessor {
         );
 
         return Result.STALE_OR_MISSING;
+    }
+
+    /**
+     * Diagnostic failures must never trigger handler
+     * reexecution or change a committed outcome.
+     */
+    private void recordDiagnostic(
+            ExecutionLifecycleService.ClaimedExecution claim,
+            Runnable operation
+    ) {
+
+        /*
+         * Normal processor invocations are outside
+         * transactions. An unexpected surrounding
+         * transaction could leave claim/outcome changes
+         * uncommitted. Do not publish a committed
+         * diagnostic in that situation.
+         */
+        if (TransactionSynchronizationManager
+                .isActualTransactionActive()) {
+
+            log.warn(
+                    "Execution diagnostic skipped inside transaction: executionId={}",
+                    claim.executionId()
+            );
+
+            return;
+        }
+
+        try {
+
+            operation.run();
+
+        } catch (RuntimeException exception) {
+
+            log.warn(
+                    "Execution diagnostic persistence failed: executionId={}, errorType={}",
+                    claim.executionId(),
+                    exception.getClass().getSimpleName()
+            );
+        }
     }
 }

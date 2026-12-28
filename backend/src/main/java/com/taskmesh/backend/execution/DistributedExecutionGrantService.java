@@ -162,7 +162,9 @@ public class DistributedExecutionGrantService {
                   AND w.instance_id =
                       a.worker_instance_id
 
-                  AND w.status IN ('ONLINE', 'BUSY')
+                  AND w.status IN (
+                      'ONLINE', 'BUSY', 'DRAINING'
+                  )
                   AND w.active_jobs > 0
                   AND w.active_jobs <=
                       w.max_concurrent_jobs

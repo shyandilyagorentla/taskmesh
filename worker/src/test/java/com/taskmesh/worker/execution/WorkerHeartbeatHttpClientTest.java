@@ -279,6 +279,146 @@ class WorkerHeartbeatHttpClientTest {
         return exception;
     }
 
+
+    @Test
+    void shouldRecognizeAuthenticatedDrainNotification() {
+
+        responder = attempt ->
+                jsonReply(
+                        409,
+                        acknowledgement(
+                                snapshot(42L),
+                                "DRAIN_REQUIRED"
+                        )
+                );
+
+        var failure = assertFailure(
+                WorkerHeartbeatHttpClient
+                        .FailureReason.DRAIN_REQUIRED
+        );
+
+        assertEquals(
+                409,
+                failure.httpStatus()
+        );
+
+        assertEquals(
+                1,
+                captured.size()
+        );
+    }
+
+    @Test
+    void shouldRejectMismatchedDrainNotification() {
+
+        String valid = acknowledgement(
+                snapshot(42L),
+                "DRAIN_REQUIRED"
+        );
+
+        for (String invalid : List.of(
+
+                "{}",
+
+                valid + "{}",
+
+                valid.replace(
+                        "worker-1",
+                        "worker-2"
+                ),
+
+                valid.replace(
+                        INSTANCE_ID.toString(),
+                        UUID.randomUUID().toString()
+                ),
+
+                valid.replace(
+                        "\"heartbeatSequence\": 42",
+                        "\"heartbeatSequence\": 43"
+                ),
+
+                valid.replace(
+                        "\"heartbeatSequence\": 42",
+                        "\"heartbeatSequence\": 42.0"
+                ),
+
+                valid.replace(
+                        "\"disposition\":",
+                        "\"unexpected\": true,\"disposition\":"
+                ),
+
+                valid.replace(
+                        "DRAIN_REQUIRED",
+                        "STALE"
+                ),
+
+                valid.replace(
+                        "DRAIN_REQUIRED",
+                        "CONFLICT"
+                )
+        )) {
+
+            captured.clear();
+
+            responder = attempt ->
+                    jsonReply(409, invalid);
+
+            var failure = assertFailure(
+                    HTTP_REJECTED
+            );
+
+            assertEquals(
+                    409,
+                    failure.httpStatus()
+            );
+
+            assertEquals(
+                    1,
+                    captured.size()
+            );
+        }
+
+        captured.clear();
+
+        responder = attempt ->
+                new Reply(
+                        409,
+                        "text/plain",
+                        valid
+                );
+
+        assertFailure(HTTP_REJECTED);
+
+        assertEquals(1, captured.size());
+    }
+
+    @Test
+    void shouldNotAcceptDrainNotificationAsSuccessfulHeartbeat() {
+
+        responder = attempt ->
+                jsonReply(
+                        200,
+                        acknowledgement(
+                                snapshot(42L),
+                                "DRAIN_REQUIRED"
+                        )
+                );
+
+        var failure = assertFailure(
+                INVALID_ACKNOWLEDGEMENT
+        );
+
+        assertEquals(
+                200,
+                failure.httpStatus()
+        );
+
+        assertEquals(
+                1,
+                captured.size()
+        );
+    }
+
     @Test
     void shouldPublishAuthenticatedVersionedHeartbeat() {
 

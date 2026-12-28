@@ -2,6 +2,8 @@ package com.taskmesh.backend.execution;
 
 import com.taskmesh.common.domain.*;
 
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Size;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
 
@@ -116,6 +118,51 @@ public final class ExecutionDtos {
             boolean first,
             boolean last
     ) {
+    }
+
+    public record ManualRetryRequest(
+            @NotNull
+            @PositiveOrZero
+            Long expectedVersion
+    ) {
+    }
+
+    public static final int MAX_ADMIN_BATCH_SIZE = 50;
+
+    public record AdminCancellationItem(
+
+            @NotNull
+            UUID executionId,
+
+            @NotNull
+            @PositiveOrZero
+            Long expectedVersion
+
+    ) {
+    }
+
+    public record AdminCancellationRequest(
+
+            @NotNull
+            @Size(min = 1, max = MAX_ADMIN_BATCH_SIZE)
+            List<@NotNull @Valid AdminCancellationItem>
+                    executions
+
+    ) {
+    }
+
+    public record AdminCancellationResponse(
+
+            Long jobId,
+
+            List<ExecutionResponse> executions
+
+    ) {
+
+        public AdminCancellationResponse {
+
+            executions = List.copyOf(executions);
+        }
     }
 
     public record CancelExecutionRequest(

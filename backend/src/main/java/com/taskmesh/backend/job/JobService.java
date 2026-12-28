@@ -10,12 +10,17 @@ import com.taskmesh.backend.entity.AuditLog;
 
 import com.taskmesh.backend.repository.AppUserRepository;
 import com.taskmesh.backend.repository.JobRepository;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.UserRole;
 import com.taskmesh.common.domain.JobStatus;
 import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityNotFoundException;
+import jakarta.persistence.LockModeType;
+import jakarta.persistence.PersistenceContext;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +30,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import tools.jackson.databind.json.JsonMapper;
@@ -51,7 +57,7 @@ public class JobService {
 
     private final AppUserRepository userRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -59,10 +65,13 @@ public class JobService {
 
     private final LifecycleEventService lifecycleEvents;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
     public JobService(
             JobRepository jobRepository,
             AppUserRepository userRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             JdbcTemplate jdbcTemplate,
             JsonMapper jsonMapper,
             LifecycleEventService lifecycleEvents
@@ -70,21 +79,19 @@ public class JobService {
 
         this.jobRepository = jobRepository;
         this.userRepository = userRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.jdbcTemplate = jdbcTemplate;
         this.jsonMapper = jsonMapper;
         this.lifecycleEvents = lifecycleEvents;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public JobResponse create(
             JobConfigRequest request
     ) {
 
-        AppUser actor = currentActor();
-
-        requireWritePermission(actor);
+        AppUser actor = requireLockedWriteActor();
 
         validateConfiguration(request);
 
@@ -119,18 +126,16 @@ public class JobService {
         );
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public JobResponse update(
             Long jobId,
             UpdateJobRequest request
     ) {
 
-        AppUser actor = currentActor();
+        AppUser actor = requireLockedWriteActor();
 
-        requireWritePermission(actor);
-
-        Job job = findAccessibleJob(actor, jobId);
+        Job job = findLockedAccessibleJob(actor, jobId);
 
         if (!Objects.equals(
                 job.getVersion(),
@@ -175,7 +180,7 @@ public class JobService {
         return toResponse(updated);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public JobResponse transition(
             Long jobId,
@@ -183,11 +188,9 @@ public class JobService {
             JobLifecycleRequest request
     ) {
 
-        AppUser actor = currentActor();
+        AppUser actor = requireLockedWriteActor();
 
-        requireWritePermission(actor);
-
-        Job job = findAccessibleJob(actor, jobId);
+        Job job = findLockedAccessibleJob(actor, jobId);
 
         if (!Objects.equals(
                 job.getVersion(),
@@ -368,6 +371,71 @@ public class JobService {
                 .orElseThrow(
                         JobApiException::forbidden
                 );
+    }
+
+    /**
+     * Retain the current account read lock until the
+     * job mutation transaction completes.
+     */
+    private AppUser requireLockedWriteActor() {
+
+        AppUser actor = currentActor();
+
+        try {
+
+            entityManager.refresh(
+                    actor,
+                    LockModeType.PESSIMISTIC_READ
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw JobApiException.forbidden();
+        }
+
+        if (!actor.isEnabled()) {
+
+            throw JobApiException.forbidden();
+        }
+
+        requireWritePermission(actor);
+
+        return actor;
+    }
+
+    /**
+     * Canonical mutation lock order:
+     * authenticated account -> parent job.
+     */
+    private Job findLockedAccessibleJob(
+            AppUser actor,
+            Long jobId
+    ) {
+
+        Job job = findAccessibleJob(actor, jobId);
+
+        try {
+
+            entityManager.refresh(
+                    job,
+                    LockModeType.PESSIMISTIC_WRITE
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw JobApiException.notFound();
+        }
+
+        if (actor.getRole() != UserRole.ADMIN
+
+                && !actor.getId().equals(
+                        job.getCreatedBy()
+                )) {
+
+            throw JobApiException.notFound();
+        }
+
+        return job;
     }
 
     private void requireWritePermission(
@@ -616,7 +684,7 @@ public class JobService {
         audit.setNewState(newState);
         audit.setMetadata(Map.of());
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendJob(
                 resolveEventType(action),

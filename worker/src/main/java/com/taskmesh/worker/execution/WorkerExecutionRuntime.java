@@ -38,6 +38,8 @@ public final class WorkerExecutionRuntime
 
     private final WorkerLifecycleRuntime lifecycle;
 
+    private final WorkerExecutionLogRuntime logRuntime;
+
     private final Duration gracefulTimeout;
 
     private final Duration cancellationTimeout;
@@ -47,6 +49,12 @@ public final class WorkerExecutionRuntime
     private final Duration schedulerStopTimeout;
 
     private volatile boolean accepting;
+
+    private volatile boolean draining;
+
+    private volatile boolean drainAdmissionClosed;
+
+    private volatile boolean drainCompleted;
 
     private boolean started;
 
@@ -84,6 +92,36 @@ public final class WorkerExecutionRuntime
             Duration resultDrainTimeout,
             Duration schedulerStopTimeout
     ) {
+
+        this(
+                engine,
+                pending,
+                coordinator,
+                retryRuntime,
+                lifecycle,
+                gracefulTimeout,
+                cancellationTimeout,
+                resultDrainTimeout,
+                schedulerStopTimeout,
+                null
+        );
+    }
+
+    WorkerExecutionRuntime(
+            WorkerExecutionEngine engine,
+            WorkerPendingResults pending,
+            WorkerExecutionCoordinator coordinator,
+            WorkerResultRetryRuntime retryRuntime,
+            WorkerLifecycleRuntime lifecycle,
+            Duration gracefulTimeout,
+            Duration cancellationTimeout,
+            Duration resultDrainTimeout,
+            Duration schedulerStopTimeout,
+            WorkerExecutionLogRuntime logRuntime
+    ) {
+
+        this.logRuntime = logRuntime;
+
 
         this.engine = Objects.requireNonNull(engine);
 
@@ -134,6 +172,11 @@ public final class WorkerExecutionRuntime
 
         retryRuntime.start();
 
+        if (logRuntime != null) {
+
+            logRuntime.start();
+        }
+
         started = true;
 
         accepting = true;
@@ -175,6 +218,25 @@ public final class WorkerExecutionRuntime
         );
     }
 
+    boolean hasActiveExecutions() {
+
+        return engine.activeExecutionCount() > 0;
+    }
+
+    boolean cancelOwnedExecution(
+            com.taskmesh.common.execution
+                    .WorkerCancellationPoll.Command command
+    ) {
+
+        Objects.requireNonNull(command);
+
+        return engine.cancel(
+                command.executionId(),
+                command.attemptId(),
+                command.fencingToken()
+        );
+    }
+
     public void awaitClaimAdmission() {
 
         coordinator.awaitClaimAdmission();
@@ -182,7 +244,100 @@ public final class WorkerExecutionRuntime
 
     public boolean isAccepting() {
 
-        return accepting && lifecycle.isOnline();
+        return accepting
+                && !draining
+                && lifecycle.isOnline();
+    }
+
+    public boolean isDraining() {
+
+        return draining;
+    }
+
+    public void beginDrain() {
+
+        /*
+         * Close the runtime gate immediately.
+         *
+         * Coordinator admission is serialized with
+         * the existing in-flight claim reservation.
+         */
+
+        draining = true;
+
+        accepting = false;
+
+        coordinator.beginDrain();
+
+        drainAdmissionClosed = true;
+
+        /*
+         * Deliberately preserve handler execution,
+         * cancellation polling and result retries.
+         */
+    }
+
+
+    public boolean isDrainCompleted() {
+
+        return drainCompleted;
+    }
+
+    /**
+     * Retirement is allowed only after the admission
+     * barrier and all local reservations have cleared.
+     */
+    public synchronized boolean tryCompleteDrain() {
+
+        if (drainCompleted) {
+
+            return true;
+        }
+
+        if (!started
+                || closed
+                || !draining
+                || !drainAdmissionClosed
+                || accepting) {
+
+            return false;
+        }
+
+        /*
+         * occupiedSlots includes reserved handlers.
+         *
+         * isDrained includes reserved, completed
+         * and in-flight result reporting entries.
+         */
+
+        if (engine.occupiedSlots() != 0
+                || !pending.isDrained()) {
+
+            return false;
+        }
+
+        /*
+         * Admission is already closed. Check active
+         * collectors before checking the log buffer.
+         */
+        if (logRuntime != null
+
+                && (
+                    coordinator.hasPendingDiagnosticCollectors()
+                    || !logRuntime.isDrained()
+                )) {
+
+            return false;
+        }
+
+        if (!lifecycle.tryReportDrainedOffline()) {
+
+            return false;
+        }
+
+        drainCompleted = true;
+
+        return true;
     }
 
 
@@ -229,6 +384,16 @@ public final class WorkerExecutionRuntime
         );
     }
 
+    public Optional<WorkerExecutionLogBuffer.Snapshot>
+    diagnosticSnapshot() {
+
+        return logRuntime == null
+
+                ? Optional.empty()
+
+                : Optional.of(logRuntime.snapshot());
+    }
+
     public WorkerPendingResults.Snapshot snapshot() {
 
         return pending.snapshot();
@@ -255,6 +420,11 @@ public final class WorkerExecutionRuntime
         boolean cleanShutdown = false;
 
         try {
+
+            if (logRuntime != null) {
+
+                coordinator.beginDrain();
+            }
 
             pending.stopAdmission();
 
@@ -287,6 +457,11 @@ public final class WorkerExecutionRuntime
                 // Keep the reporting scheduler running
                 // while completed results are drained.
                 resultsDrained = awaitResults();
+
+                if (resultsDrained && logRuntime != null) {
+
+                    awaitDiagnostics();
+                }
             }
 
         } finally {
@@ -314,6 +489,8 @@ public final class WorkerExecutionRuntime
 
             } finally {
 
+                stopDiagnostics();
+
                 if (!cleanShutdown) {
 
                     lifecycle.suppressOfflineNotification();
@@ -332,6 +509,80 @@ public final class WorkerExecutionRuntime
                     );
                 }
             }
+        }
+    }
+
+    private void awaitDiagnostics() {
+
+        long deadline = System.nanoTime()
+                + Duration.ofSeconds(2).toNanos();
+
+        while (!Thread.currentThread().isInterrupted()) {
+
+            if (!coordinator.hasPendingDiagnosticCollectors()
+                    && logRuntime.isDrained()) {
+
+                return;
+            }
+
+            long remaining = deadline - System.nanoTime();
+
+            if (remaining <= 0) {
+
+                return;
+            }
+
+            try {
+
+                TimeUnit.NANOSECONDS.sleep(
+                        Math.min(
+                                remaining,
+                                TimeUnit.MILLISECONDS.toNanos(20)
+                        )
+                );
+
+            } catch (InterruptedException exception) {
+
+                Thread.currentThread().interrupt();
+
+                return;
+            }
+        }
+    }
+
+    private void stopDiagnostics() {
+
+        if (logRuntime == null) {
+
+            return;
+        }
+
+        try {
+
+            boolean stopped = logRuntime.stop(
+                    schedulerStopTimeout
+            );
+
+            var snapshot = logRuntime.snapshot();
+
+            if (!stopped
+                    || !snapshot.empty()
+                    || coordinator.hasPendingDiagnosticCollectors()) {
+
+                LOG.warn(
+                        "Worker diagnostic shutdown incomplete: schedulerStopped={}, pendingBatches={}, droppedBatches={}",
+                        stopped,
+                        snapshot.pendingBatches(),
+                        snapshot.droppedBatches()
+                );
+            }
+
+        } catch (RuntimeException exception) {
+
+            LOG.warn(
+                    "Worker diagnostic shutdown failed: errorType={}",
+                    exception.getClass().getSimpleName()
+            );
         }
     }
 

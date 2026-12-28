@@ -60,6 +60,30 @@ class WorkerClaimPollingRuntimeTest {
         polling.destroy();
     }
 
+
+    @Test
+    void shouldAllowPollingStartupAfterDrainNotification() {
+
+        when(execution.isAccepting())
+                .thenReturn(false);
+
+        when(execution.isDraining())
+                .thenReturn(true);
+
+        assertDoesNotThrow(
+                () -> polling.run(null)
+        );
+
+        assertTrue(polling.isRunning());
+
+        polling.pollOnce();
+
+        verifyNoInteractions(client);
+
+        verify(execution, never())
+                .claimAndExecute(any());
+    }
+
     @Test
     void shouldNotPollBeforeStartup() {
 

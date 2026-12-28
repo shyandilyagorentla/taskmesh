@@ -2,6 +2,16 @@ package com.taskmesh.backend.integration;
 
 import org.junit.jupiter.api.AfterEach;
 
+import com.taskmesh.common.execution.WorkerExecutionLogReceipt;
+import com.taskmesh.common.execution.WorkerExecutionLogReceipt.Disposition;
+import com.taskmesh.common.execution.WorkerExecutionLogReceipt.Event;
+
+import com.taskmesh.backend.execution.WorkerExecutionLogReceiptService;
+import com.taskmesh.backend.execution.WorkerExecutionLogReceiptService.ReceiptException;
+import com.taskmesh.backend.execution.WorkerExecutionLogReceiptService.FailureReason;
+
+import org.springframework.dao.DataIntegrityViolationException;
+
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -531,6 +541,16 @@ class WorkerResultReceiptCommitIntegrationTest {
 
             jdbc.update(
                     """
+                    DELETE FROM execution_logs
+                    WHERE execution_id = ?
+                      AND attempt_id = ?
+                    """,
+                    fixture.executionRowId(),
+                    fixture.attemptId()
+            );
+
+            jdbc.update(
+                    """
                     DELETE FROM worker_result_inbox
                     WHERE attempt_id = ?
                     """,
@@ -1034,5 +1054,598 @@ class WorkerResultReceiptCommitIntegrationTest {
                 1,
                 receiptCount(fixture)
         );
+    }
+
+    @Autowired
+    private WorkerExecutionLogReceiptService logReceipts;
+
+    /*
+     * Adapt the existing legacy receipt fixture to the
+     * distributed ownership metadata expected by logs.
+     *
+     * These tests verify ingestion against committed
+     * receipts. Actual claim-to-log HTTP verification
+     * remains a separate integration stage.
+     */
+    private void bindLogOwnership(Fixture fixture) {
+
+        transaction().executeWithoutResult(status -> {
+
+            jdbc.update(
+                    """
+                    UPDATE job_executions
+                    SET execution_engine = 'DISTRIBUTED'
+                    WHERE id = ?
+                    """,
+                    fixture.executionRowId()
+            );
+
+            jdbc.update(
+                    """
+                    UPDATE execution_attempts
+                    SET assignment_event_id = ?
+                    WHERE id = ?
+                    """,
+                    fixture.assignmentId(),
+                    fixture.attemptId()
+            );
+        });
+    }
+
+    private WorkerExecutionLogReceipt logRequest(
+            WorkerExecutionResult report
+    ) {
+
+        return new WorkerExecutionLogReceipt(
+
+                UUID.randomUUID(),
+
+                report.assignmentEventId(),
+
+                report.executionId(),
+
+                report.jobId(),
+
+                report.attemptId(),
+
+                report.attemptNumber(),
+
+                report.workerId(),
+
+                report.workerInstanceId(),
+
+                report.fencingToken(),
+
+                report.executionVersion()
+        );
+    }
+
+    private WorkerExecutionLogReceipt committedLogRequest(
+            Fixture fixture
+    ) {
+
+        var report = report(fixture);
+
+        assertEquals(
+
+                WorkerResultReceiptService
+                        .Disposition.DURABLY_RECEIVED,
+
+                committedReceiptService.receive(
+                        report.workerId(),
+                        report
+                )
+        );
+
+        bindLogOwnership(fixture);
+
+        return logRequest(report);
+    }
+
+    private long diagnosticCount(Fixture fixture) {
+
+        return jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM execution_logs
+                WHERE execution_id = ?
+                  AND attempt_id = ?
+                """,
+                Long.class,
+                fixture.executionRowId(),
+                fixture.attemptId()
+        );
+    }
+
+    private Map<String, Object> diagnostic(
+            UUID logId
+    ) {
+
+        return jdbc.queryForMap(
+                """
+                SELECT execution_id,
+                       attempt_id,
+                       correlation_id,
+                       log_level,
+                       source,
+                       message,
+                       context::text AS context_json,
+                       context->>'event' AS event,
+                       context->>'reportedOutcome' AS outcome
+                FROM execution_logs
+                WHERE log_id = ?
+                """,
+                logId
+        );
+    }
+
+    private void assertLogRejection(
+
+            String workerId,
+
+            WorkerExecutionLogReceipt request,
+
+            FailureReason reason
+
+    ) {
+
+        var failure = assertThrows(
+
+                ReceiptException.class,
+
+                () -> logReceipts.receive(
+                        workerId,
+                        request
+                )
+        );
+
+        assertEquals(reason, failure.reason());
+    }
+
+    @Test
+    void shouldPersistCanonicalDiagnosticsForCommittedResultReceipt() {
+
+        var fixture = createCommittedFixture();
+
+        var request = committedLogRequest(fixture);
+
+        var executionBefore = jdbc.queryForMap(
+                """
+                SELECT status, version, attempt_count
+                FROM job_executions
+                WHERE id = ?
+                """,
+                fixture.executionRowId()
+        );
+
+        var workerBefore = jdbc.queryForMap(
+                """
+                SELECT status, version, active_jobs
+                FROM workers
+                WHERE id = ?
+                """,
+                fixture.workerRegistryId()
+        );
+
+        var ack = logReceipts.receive(
+                request.workerId(),
+                request
+        );
+
+        assertEquals(
+                Disposition.DURABLY_RECEIVED,
+                ack.disposition()
+        );
+
+        assertEquals(request.batchId(), ack.batchId());
+
+        assertEquals(2L, diagnosticCount(fixture));
+
+        var started = diagnostic(
+                request.logId(Event.ATTEMPT_STARTED)
+        );
+
+        var outcome = diagnostic(
+                request.logId(Event.ATTEMPT_OUTCOME_READY)
+        );
+
+        assertEquals("ATTEMPT_STARTED", started.get("event"));
+
+        assertEquals(
+                "ATTEMPT_OUTCOME_READY",
+                outcome.get("event")
+        );
+
+        assertEquals("SUCCEEDED", outcome.get("outcome"));
+
+        for (var log : List.of(started, outcome)) {
+
+            assertEquals(
+                    fixture.attemptId(),
+                    ((Number) log.get("attempt_id")).longValue()
+            );
+
+            assertEquals(
+                    fixture.executionRowId(),
+                    ((Number) log.get("execution_id")).longValue()
+            );
+
+            assertEquals(
+                    request.executionId(),
+                    log.get("correlation_id")
+            );
+
+            assertEquals("INFO", log.get("log_level"));
+
+            assertEquals("worker.execution", log.get("source"));
+
+            assertFalse(
+                    log.get("context_json").toString()
+                            .contains("completed")
+            );
+        }
+
+        assertEquals(
+
+                executionBefore,
+
+                jdbc.queryForMap(
+                        """
+                        SELECT status, version, attempt_count
+                        FROM job_executions
+                        WHERE id = ?
+                        """,
+                        fixture.executionRowId()
+                )
+        );
+
+        assertEquals(
+
+                workerBefore,
+
+                jdbc.queryForMap(
+                        """
+                        SELECT status, version, active_jobs
+                        FROM workers
+                        WHERE id = ?
+                        """,
+                        fixture.workerRegistryId()
+                )
+        );
+    }
+
+    @Test
+    void shouldDeduplicateDiagnosticsEvenWhenTransportBatchIdChanges() {
+
+        var fixture = createCommittedFixture();
+
+        var first = committedLogRequest(fixture);
+
+        assertEquals(
+
+                Disposition.DURABLY_RECEIVED,
+
+                logReceipts.receive(
+                        first.workerId(), first
+                ).disposition()
+        );
+
+        var retry = new WorkerExecutionLogReceipt(
+
+                UUID.randomUUID(),
+
+                first.assignmentEventId(),
+
+                first.executionId(),
+
+                first.jobId(),
+
+                first.attemptId(),
+
+                first.attemptNumber(),
+
+                first.workerId(),
+
+                first.workerInstanceId(),
+
+                first.fencingToken(),
+
+                first.executionVersion()
+        );
+
+        var ack = logReceipts.receive(
+                retry.workerId(),
+                retry
+        );
+
+        assertEquals(
+                Disposition.DURABLE_DUPLICATE,
+                ack.disposition()
+        );
+
+        assertEquals(retry.batchId(), ack.batchId());
+
+        assertEquals(
+                first.logId(Event.ATTEMPT_STARTED),
+                retry.logId(Event.ATTEMPT_STARTED)
+        );
+
+        assertEquals(2L, diagnosticCount(fixture));
+    }
+
+    @Test
+    void shouldRequireDurableResultBeforeAcceptingDiagnostics() {
+
+        var fixture = createCommittedFixture();
+
+        var report = report(fixture);
+
+        bindLogOwnership(fixture);
+
+        var request = logRequest(report);
+
+        assertLogRejection(
+
+                request.workerId(),
+
+                request,
+
+                FailureReason.RECEIPT_PENDING
+        );
+
+        assertEquals(0L, diagnosticCount(fixture));
+
+        assertEquals(0, receiptCount(fixture));
+    }
+
+    @Test
+    void shouldRejectForeignWorkerInstanceAndFencingIdentity() {
+
+        var fixture = createCommittedFixture();
+
+        var request = committedLogRequest(fixture);
+
+        assertLogRejection(
+
+                "unrelated-worker",
+
+                request,
+
+                FailureReason.OWNERSHIP_REJECTED
+        );
+
+        for (long token : new long[]{
+
+                request.fencingToken(),
+
+                request.fencingToken() + 1
+        }) {
+
+            var invalid = new WorkerExecutionLogReceipt(
+
+                    UUID.randomUUID(),
+
+                    request.assignmentEventId(),
+
+                    request.executionId(),
+
+                    request.jobId(),
+
+                    request.attemptId(),
+
+                    request.attemptNumber(),
+
+                    request.workerId(),
+
+                    token == request.fencingToken()
+
+                            ? UUID.randomUUID()
+
+                            : request.workerInstanceId(),
+
+                    token,
+
+                    request.executionVersion()
+            );
+
+            assertLogRejection(
+
+                    invalid.workerId(),
+
+                    invalid,
+
+                    FailureReason.OWNERSHIP_REJECTED
+            );
+        }
+
+        var wrongExecution = new WorkerExecutionLogReceipt(
+
+                UUID.randomUUID(),
+
+                request.assignmentEventId(),
+
+                UUID.randomUUID(),
+
+                request.jobId(),
+
+                request.attemptId(),
+
+                request.attemptNumber(),
+
+                request.workerId(),
+
+                request.workerInstanceId(),
+
+                request.fencingToken(),
+
+                request.executionVersion()
+        );
+
+        assertLogRejection(
+
+                wrongExecution.workerId(),
+
+                wrongExecution,
+
+                FailureReason.OWNERSHIP_REJECTED
+        );
+
+        assertEquals(0L, diagnosticCount(fixture));
+    }
+
+    @Test
+    void shouldAcceptHistoricalDiagnosticsAfterReceiptApplication() {
+
+        var fixture = createCommittedFixture();
+
+        var request = committedLogRequest(fixture);
+
+        transaction().executeWithoutResult(status -> {
+
+            revokeLease(fixture);
+
+            jdbc.update(
+                    """
+                    UPDATE worker_result_inbox
+                    SET status = 'APPLIED',
+                        processed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP,
+                        version = version + 1
+                    WHERE attempt_id = ?
+                    """,
+                    fixture.attemptId()
+            );
+        });
+
+        assertEquals(
+
+                Disposition.DURABLY_RECEIVED,
+
+                logReceipts.receive(
+                        request.workerId(),
+                        request
+                ).disposition()
+        );
+
+        assertEquals(2L, diagnosticCount(fixture));
+    }
+
+    @Test
+    void shouldRollbackBothDiagnosticsWhenSecondInsertFails() {
+
+        var fixture = createCommittedFixture();
+
+        var request = committedLogRequest(fixture);
+
+        assertThrows(
+
+                DataIntegrityViolationException.class,
+
+                () -> transaction().executeWithoutResult(
+                        status -> {
+
+                            jdbc.execute(
+                                    """
+                                    ALTER TABLE execution_logs
+                                    ADD CONSTRAINT test_worker_log_atomic
+                                    CHECK (
+                                        log_id <> '%s'::uuid
+                                    )
+                                    NOT VALID
+                                    """.formatted(
+                                            request.logId(
+                                                    Event.ATTEMPT_OUTCOME_READY
+                                            )
+                                    )
+                            );
+
+                            logReceipts.receive(
+                                    request.workerId(),
+                                    request
+                            );
+                        }
+                )
+        );
+
+        assertEquals(0L, diagnosticCount(fixture));
+
+        assertEquals(
+
+                0L,
+
+                jdbc.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM pg_constraint
+                        WHERE conname =
+                              'test_worker_log_atomic'
+                        """,
+                        Long.class
+                )
+        );
+
+        assertEquals(
+
+                Disposition.DURABLY_RECEIVED,
+
+                logReceipts.receive(
+                        request.workerId(),
+                        request
+                ).disposition()
+        );
+
+        assertEquals(2L, diagnosticCount(fixture));
+    }
+
+    @Test
+    void shouldPersistExactlyTwoDiagnosticsForConcurrentReceipts()
+            throws Exception {
+
+        var fixture = createCommittedFixture();
+
+        var request = committedLogRequest(fixture);
+
+        List<Callable<Disposition>> operations =
+                new ArrayList<>();
+
+        for (int i = 0; i < 4; i++) {
+
+            operations.add(
+
+                    () -> logReceipts.receive(
+
+                            request.workerId(),
+
+                            request
+
+                    ).disposition()
+            );
+        }
+
+        var dispositions = concurrently(operations);
+
+        assertEquals(
+
+                1L,
+
+                dispositions.stream()
+                        .filter(
+                                Disposition.DURABLY_RECEIVED::equals
+                        )
+                        .count()
+        );
+
+        assertEquals(
+
+                3L,
+
+                dispositions.stream()
+                        .filter(
+                                Disposition.DURABLE_DUPLICATE::equals
+                        )
+                        .count()
+        );
+
+        assertEquals(2L, diagnosticCount(fixture));
     }
 }

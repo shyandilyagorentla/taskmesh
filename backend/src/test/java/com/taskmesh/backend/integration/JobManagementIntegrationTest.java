@@ -887,4 +887,89 @@ class JobManagementIntegrationTest {
         assertEquals(0L, count);
     }
 
+
+    @Test
+    void shouldPreserveJobConfigurationWithoutCopyingRawContentIntoAudit()
+            throws Exception {
+
+        AppUser operator = createUser(UserRole.OPERATOR);
+
+        String hidden =
+                "synthetic-job-content-909-" + UUID.randomUUID();
+
+        String body = configuration("Audit Protection Job")
+                .replace(
+                        "Integration test job",
+                        hidden
+                );
+
+        String response = create(operator, body)
+                .andExpect(status().isCreated())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        Number id = JsonPath.read(response, "$.id");
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job stored = jobRepository.findById(
+                id.longValue()
+        ).orElseThrow();
+
+        assertEquals(hidden, stored.getDescription());
+
+        assertEquals(
+                500,
+                ((Number) stored.getPayload()
+                        .get("durationMs")).intValue()
+        );
+
+        assertEquals(
+                1L,
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM audit_logs
+                        WHERE actor_user_id = ?
+                          AND resource_type = 'JOB'
+                          AND resource_id = ?
+                          AND action = 'JOB_CREATED'
+                          AND outcome = 'SUCCESS'
+                          AND previous_state IS NULL
+                          AND new_state ->> 'status' = 'DRAFT'
+                          AND new_state ->> 'jobType' = 'SIMULATION'
+                          AND new_state ->> 'version' = '0'
+                          AND new_state ->> 'timeoutSeconds' = '300'
+                          AND NOT jsonb_exists(new_state, 'payload')
+                          AND NOT jsonb_exists(new_state, 'description')
+                        """,
+                        Long.class,
+                        operator.getId(),
+                        id.toString()
+                )
+        );
+
+        String auditRow = jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(a)::text
+                FROM audit_logs a
+                WHERE actor_user_id = ?
+                  AND resource_type = 'JOB'
+                  AND resource_id = ?
+                  AND action = 'JOB_CREATED'
+                """,
+                String.class,
+                operator.getId(),
+                id.toString()
+        );
+
+        assertNotNull(auditRow);
+
+        assertFalse(
+                auditRow.contains(hidden),
+                "Raw job description reached the audit record"
+        );
+    }
 }

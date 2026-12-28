@@ -4,7 +4,7 @@ import com.taskmesh.backend.entity.AuditLog;
 import com.taskmesh.backend.entity.JobExecution;
 
 import com.taskmesh.backend.event.LifecycleEventService;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
@@ -52,7 +52,7 @@ public class WorkflowNodeReleaseService {
 
     private final LifecycleEventService lifecycleEvents;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final EntityManager entityManager;
 
@@ -64,7 +64,7 @@ public class WorkflowNodeReleaseService {
 
             LifecycleEventService lifecycleEvents,
 
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
 
             EntityManager entityManager
 
@@ -77,7 +77,7 @@ public class WorkflowNodeReleaseService {
         this.lifecycleEvents =
                 Objects.requireNonNull(lifecycleEvents);
 
-        this.audits = Objects.requireNonNull(audits);
+        this.auditWriter = Objects.requireNonNull(auditWriter);
 
         this.entityManager =
                 Objects.requireNonNull(entityManager);
@@ -552,7 +552,7 @@ public class WorkflowNodeReleaseService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
     }
 
     private void requireReadCommitted() {

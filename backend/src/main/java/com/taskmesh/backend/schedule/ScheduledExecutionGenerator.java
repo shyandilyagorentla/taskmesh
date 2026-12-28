@@ -6,7 +6,7 @@ import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobExecution;
 import com.taskmesh.backend.entity.JobSchedule;
 
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 import com.taskmesh.backend.repository.JobScheduleRepository;
 
@@ -44,7 +44,7 @@ public class ScheduledExecutionGenerator {
 
     private final JobScheduleRepository scheduleRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -52,14 +52,14 @@ public class ScheduledExecutionGenerator {
             EntityManager entityManager,
             JobExecutionRepository executionRepository,
             JobScheduleRepository scheduleRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             LifecycleEventService lifecycleEvents
     ) {
 
         this.entityManager = entityManager;
         this.executionRepository = executionRepository;
         this.scheduleRepository = scheduleRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.lifecycleEvents = lifecycleEvents;
     }
 
@@ -317,6 +317,6 @@ public class ScheduledExecutionGenerator {
                 "scheduleStatus", schedule.getStatus().name()
         ));
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
     }
 }

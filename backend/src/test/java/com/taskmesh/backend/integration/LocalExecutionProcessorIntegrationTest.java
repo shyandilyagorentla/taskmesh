@@ -536,6 +536,45 @@ class LocalExecutionProcessorIntegrationTest
                 reload(execution).getAttemptCount()
         );
 
+        var retryLogs = persistedLogs(execution);
+
+        assertEquals(4, retryLogs.size());
+
+        assertEquals(
+                List.of("1", "1", "2", "2"),
+                retryLogs.stream()
+                        .map(row -> row.get("attempt_number"))
+                        .toList()
+        );
+
+        assertEquals(
+                List.of(
+                        "ATTEMPT_STARTED",
+                        "ATTEMPT_OUTCOME_COMMITTED",
+                        "ATTEMPT_STARTED",
+                        "ATTEMPT_OUTCOME_COMMITTED"
+                ),
+                retryLogs.stream()
+                        .map(row -> row.get("event"))
+                        .toList()
+        );
+
+        for (var entry : retryLogs) {
+
+            assertEquals(
+                    execution.getExecutionId(),
+                    entry.get("correlation_id")
+            );
+        }
+
+        assertEquals(
+                4L,
+                retryLogs.stream()
+                        .map(row -> row.get("log_id"))
+                        .distinct()
+                        .count()
+        );
+
         Map<String, Long> expectedEvents = Map.of(
 
                 "EXECUTION_QUEUED", 2L,
@@ -579,4 +618,267 @@ class LocalExecutionProcessorIntegrationTest
         }
     }
 
+
+    private List<Map<String, Object>> persistedLogs(
+            JobExecution execution
+    ) {
+
+        return jdbcTemplate.queryForList(
+                """
+                SELECT log_id,
+                       correlation_id,
+                       attempt_id,
+                       log_level,
+                       source,
+                       message,
+                       context::text AS context_json,
+                       context->>'event' AS event,
+                       context->>'engine' AS engine,
+                       context->>'attemptNumber' AS attempt_number,
+                       context->>'handlerOutcome' AS handler_outcome,
+                       context->>'errorCode' AS error_code
+                FROM execution_logs
+                WHERE execution_id = ?
+                ORDER BY logged_at, id
+                """,
+                execution.getId()
+        );
+    }
+
+    private void assertLogPair(
+            JobExecution execution,
+            String outcomeLevel,
+            String handlerOutcome
+    ) {
+
+        var entries = persistedLogs(execution);
+
+        assertEquals(2, entries.size());
+
+        assertEquals(
+                "ATTEMPT_STARTED",
+                entries.get(0).get("event")
+        );
+
+        assertEquals(
+                "ATTEMPT_OUTCOME_COMMITTED",
+                entries.get(1).get("event")
+        );
+
+        assertEquals("INFO", entries.get(0).get("log_level"));
+
+        assertEquals(outcomeLevel, entries.get(1).get("log_level"));
+
+        assertEquals(
+                handlerOutcome,
+                entries.get(1).get("handler_outcome")
+        );
+
+        assertNotEquals(
+                entries.get(0).get("log_id"),
+                entries.get(1).get("log_id")
+        );
+
+        for (var entry : entries) {
+
+            assertEquals(
+                    execution.getExecutionId(),
+                    entry.get("correlation_id")
+            );
+
+            assertNull(entry.get("attempt_id"));
+
+            assertEquals("LOCAL", entry.get("engine"));
+
+            assertEquals("1", entry.get("attempt_number"));
+
+            assertEquals(
+                    "backend.local-executor",
+                    entry.get("source")
+            );
+        }
+    }
+
+    @Test
+    void shouldPersistCorrelatedLocalLogsWithoutRawHandlerPayload() {
+
+        var execution = createExecution(
+                JobStatus.ACTIVE,
+                JobType.CHECKSUM,
+                Map.of("input", "private-log-fixture-value"),
+                30,
+                2
+        );
+
+        process();
+
+        assertEquals(
+                ExecutionStatus.SUCCEEDED,
+                reload(execution).getStatus()
+        );
+
+        assertLogPair(execution, "INFO", "SUCCEEDED");
+
+        for (var entry : persistedLogs(execution)) {
+
+            assertFalse(
+                    entry.toString().contains(
+                            "private-log-fixture-value"
+                    )
+            );
+        }
+
+        assertEquals(
+                LocalExecutionProcessor.Result.IDLE,
+                processor.processNext(25)
+        );
+
+        assertEquals(2, persistedLogs(execution).size());
+    }
+
+    @Test
+    void shouldPersistFailureAndTimeoutDiagnostics() {
+
+        var failed = createExecution(
+                JobStatus.ACTIVE,
+                JobType.SIMULATION,
+                Map.of(
+                        "durationMs", 0,
+                        "failureMode", "PERMANENT"
+                ),
+                30,
+                2
+        );
+
+        process();
+
+        assertEquals(
+                ExecutionStatus.DEAD_LETTER,
+                reload(failed).getStatus()
+        );
+
+        assertLogPair(failed, "ERROR", "FAILED");
+
+        assertEquals(
+                "PERMANENT_FAILURE",
+                persistedLogs(failed).get(1).get("error_code")
+        );
+
+        var timedOut = createExecution(
+                JobStatus.ACTIVE,
+                JobType.SIMULATION,
+                Map.of("durationMs", 3000),
+                1,
+                2
+        );
+
+        process();
+
+        assertEquals(
+                ExecutionStatus.TIMED_OUT,
+                reload(timedOut).getStatus()
+        );
+
+        assertLogPair(timedOut, "WARN", "TIMED_OUT");
+
+        assertEquals(
+                "TIMED_OUT",
+                persistedLogs(timedOut).get(1).get("error_code")
+        );
+    }
+
+    @Test
+    void shouldNotCreateLogsForUnclaimedInactiveExecution() {
+
+        var execution = createExecution(
+                JobStatus.PAUSED,
+                JobType.SIMULATION,
+                Map.of("durationMs", 0),
+                30,
+                2
+        );
+
+        assertEquals(
+                LocalExecutionProcessor.Result.IDLE,
+                processor.processNext(25)
+        );
+
+        assertEquals(
+                ExecutionStatus.SCHEDULED,
+                reload(execution).getStatus()
+        );
+
+        assertTrue(persistedLogs(execution).isEmpty());
+    }
+
+    @Test
+    void shouldCommitSuccessfulExecutionDespiteDatabaseLogRejection() {
+
+        assertEquals(
+                "taskmesh_test",
+                jdbcTemplate.queryForObject(
+                        "SELECT current_database()",
+                        String.class
+                )
+        );
+
+        var execution = createExecution(
+                JobStatus.ACTIVE,
+                JobType.SIMULATION,
+                Map.of("durationMs", 0),
+                30,
+                2
+        );
+
+        /*
+         * Temporary test-only constraint affecting
+         * this exact execution. Existing rows are
+         * not modified.
+         */
+        jdbcTemplate.execute(
+                """
+                ALTER TABLE execution_logs
+                ADD CONSTRAINT test_local_log_rejection
+                CHECK (execution_id <> %d)
+                NOT VALID
+                """.formatted(execution.getId())
+        );
+
+        try {
+
+            process();
+
+            var stored = reload(execution);
+
+            assertEquals(
+                    ExecutionStatus.SUCCEEDED,
+                    stored.getStatus()
+            );
+
+            assertEquals(1, stored.getAttemptCount());
+
+            assertTrue(
+                    persistedLogs(execution).isEmpty()
+            );
+
+            assertEquals(
+                    LocalExecutionProcessor.Result.IDLE,
+                    processor.processNext(25)
+            );
+
+            assertEquals(
+                    1,
+                    reload(execution).getAttemptCount()
+            );
+
+        } finally {
+
+            jdbcTemplate.execute(
+                    """
+                    ALTER TABLE execution_logs
+                    DROP CONSTRAINT test_local_log_rejection
+                    """
+            );
+        }
+    }
 }

@@ -77,7 +77,8 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
-            JwtAccountAuthenticationConverter jwtConverter
+            JwtAccountAuthenticationConverter jwtConverter,
+            PrivilegedDenialAuditService denialAudits
     ) throws Exception {
 
         http
@@ -113,6 +114,15 @@ public class SecurityConfig {
                         )
                 )
 
+                .addFilterAfter(
+                        new PrivilegedDenialAuditFilter(
+                                denialAudits
+                        ),
+                        org.springframework.security.oauth2
+                                .server.resource.web.authentication
+                                .BearerTokenAuthenticationFilter.class
+                )
+
                 .authorizeHttpRequests(authorize ->
                         authorize
 
@@ -140,8 +150,22 @@ public class SecurityConfig {
 
                                 .requestMatchers(
                                         HttpMethod.GET,
+                                        "/api/admin/workers/*"
+                                )
+                                .hasRole("ADMIN")
+
+                                .requestMatchers(
+                                        HttpMethod.POST,
+                                        "/api/admin/workers/*/drain"
+                                )
+                                .hasRole("ADMIN")
+
+                                .requestMatchers(
+                                        HttpMethod.GET,
                                         "/api/admin/users",
-                                        "/api/admin/users/*"
+                                        "/api/admin/users/*",
+                                        "/api/admin/audit-logs",
+                                        "/api/admin/audit-logs/*"
                                 )
                                 .hasRole("ADMIN")
 
@@ -218,7 +242,8 @@ public class SecurityConfig {
                                 .requestMatchers(
                                         HttpMethod.GET,
                                         "/api/jobs/*/executions",
-                                        "/api/executions/*"
+                                        "/api/executions/*",
+                                        "/api/executions/*/logs"
                                 )
                                 .hasAnyRole(
                                         "ADMIN", "OPERATOR", "VIEWER"
@@ -226,8 +251,15 @@ public class SecurityConfig {
 
                                 .requestMatchers(
                                         HttpMethod.POST,
+                                        "/api/admin/jobs/*/executions/cancel"
+                                )
+                                .hasRole("ADMIN")
+
+                                .requestMatchers(
+                                        HttpMethod.POST,
                                         "/api/jobs/*/executions",
-                                        "/api/executions/*/cancel"
+                                        "/api/executions/*/cancel",
+                                        "/api/executions/*/retry"
                                 )
                                 .hasAnyRole(
                                         "ADMIN", "OPERATOR"

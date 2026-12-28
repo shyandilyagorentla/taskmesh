@@ -178,4 +178,175 @@ class LocalExecutionProcessorTest {
                     );
         }
     }
+
+    @Test
+    void shouldPreserveExecutionOutcomeWhenBothDiagnosticWritesFail() {
+
+        var queue = mock(ExecutionQueueService.class);
+        var outcomes = mock(ExecutionOutcomeService.class);
+        var recorder = mock(LocalExecutionLogRecorder.class);
+
+        var claim = claim();
+
+        when(queue.claimNext(any(Instant.class), eq(25)))
+                .thenReturn(Optional.of(claim));
+
+        when(outcomes.complete(
+                eq(claim),
+                any(HandlerExecutionOutcome.class),
+                any(Instant.class)
+        )).thenReturn(ExecutionOutcomeService.Result.APPLIED);
+
+        when(recorder.recordStarted(claim))
+                .thenThrow(new IllegalStateException("fixture"));
+
+        when(recorder.recordCommittedOutcome(
+                eq(claim),
+                any(HandlerExecutionOutcome.class),
+                any(Instant.class)
+        )).thenThrow(new IllegalStateException("fixture"));
+
+        AtomicInteger invocations = new AtomicInteger();
+
+        try (var executor = new LocalHandlerExecutor(
+                registry(invocations), 1
+        )) {
+
+            var processor = new LocalExecutionProcessor(
+                    queue, executor, outcomes, null, recorder
+            );
+
+            assertEquals(
+                    LocalExecutionProcessor.Result.APPLIED,
+                    processor.processNext(25)
+            );
+
+            assertEquals(1, invocations.get());
+
+            var order = inOrder(recorder, outcomes);
+
+            order.verify(recorder).recordStarted(claim);
+
+            order.verify(outcomes).complete(
+                    eq(claim),
+                    any(HandlerExecutionOutcome.class),
+                    any(Instant.class)
+            );
+
+            order.verify(recorder).recordCommittedOutcome(
+                    eq(claim),
+                    any(HandlerExecutionOutcome.class),
+                    any(Instant.class)
+            );
+
+            verifyNoMoreInteractions(recorder);
+        }
+    }
+
+    @Test
+    void shouldRecordOutcomeOnlyAfterSuccessfulPersistenceRetry() {
+
+        var queue = mock(ExecutionQueueService.class);
+        var outcomes = mock(ExecutionOutcomeService.class);
+        var recorder = mock(LocalExecutionLogRecorder.class);
+
+        var claim = claim();
+
+        when(queue.claimNext(any(Instant.class), eq(25)))
+                .thenReturn(Optional.of(claim));
+
+        when(outcomes.complete(
+                eq(claim),
+                any(HandlerExecutionOutcome.class),
+                any(Instant.class)
+        ))
+                .thenThrow(new IllegalStateException("fixture"))
+                .thenReturn(ExecutionOutcomeService.Result.APPLIED);
+
+        AtomicInteger invocations = new AtomicInteger();
+
+        try (var executor = new LocalHandlerExecutor(
+                registry(invocations), 1
+        )) {
+
+            var processor = new LocalExecutionProcessor(
+                    queue, executor, outcomes, null, recorder
+            );
+
+            assertEquals(
+                    LocalExecutionProcessor.Result.PERSISTENCE_PENDING,
+                    processor.processNext(25)
+            );
+
+            verify(recorder).recordStarted(claim);
+
+            verify(recorder, never()).recordCommittedOutcome(
+                    any(), any(), any()
+            );
+
+            assertEquals(
+                    LocalExecutionProcessor.Result.APPLIED,
+                    processor.processNext(25)
+            );
+
+            assertEquals(1, invocations.get());
+
+            verify(recorder, times(1)).recordStarted(claim);
+
+            verify(recorder, times(1)).recordCommittedOutcome(
+                    eq(claim),
+                    any(HandlerExecutionOutcome.class),
+                    any(Instant.class)
+            );
+
+            verify(queue, times(1)).claimNext(
+                    any(Instant.class), eq(25)
+            );
+
+            verifyNoMoreInteractions(recorder);
+        }
+    }
+
+    @Test
+    void shouldNotRecordCommittedOutcomeForStaleClaim() {
+
+        var queue = mock(ExecutionQueueService.class);
+        var outcomes = mock(ExecutionOutcomeService.class);
+        var recorder = mock(LocalExecutionLogRecorder.class);
+
+        var claim = claim();
+
+        when(queue.claimNext(any(Instant.class), eq(25)))
+                .thenReturn(Optional.of(claim));
+
+        when(outcomes.complete(
+                eq(claim),
+                any(HandlerExecutionOutcome.class),
+                any(Instant.class)
+        )).thenReturn(
+                ExecutionOutcomeService.Result.STALE_OR_MISSING
+        );
+
+        try (var executor = new LocalHandlerExecutor(
+                registry(new AtomicInteger()), 1
+        )) {
+
+            var processor = new LocalExecutionProcessor(
+                    queue, executor, outcomes, null, recorder
+            );
+
+            assertEquals(
+                    LocalExecutionProcessor.Result.STALE_OR_MISSING,
+                    processor.processNext(25)
+            );
+
+            verify(recorder).recordStarted(claim);
+
+            verify(recorder, never()).recordCommittedOutcome(
+                    any(), any(), any()
+            );
+
+            verifyNoMoreInteractions(recorder);
+        }
+    }
 }

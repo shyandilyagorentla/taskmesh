@@ -3,7 +3,7 @@ package com.taskmesh.backend.execution;
 import com.taskmesh.backend.entity.AuditLog;
 import com.taskmesh.backend.entity.JobExecution;
 import com.taskmesh.backend.event.LifecycleEventService;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.backend.execution
         .DistributedWorkerResultDiscoveryService.Candidate;
@@ -95,7 +95,7 @@ public class DistributedWorkerResultApplicationService {
 
     private final EntityManager entityManager;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -108,7 +108,7 @@ public class DistributedWorkerResultApplicationService {
     public DistributedWorkerResultApplicationService(
             JdbcTemplate jdbc,
             EntityManager entityManager,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             LifecycleEventService lifecycleEvents,
             DistributedWorkerResultAuthorizationService authorization,
             DistributedWorkerCapacityReleaseService capacityRelease
@@ -119,8 +119,8 @@ public class DistributedWorkerResultApplicationService {
         this.entityManager =
                 Objects.requireNonNull(entityManager);
 
-        this.audits =
-                Objects.requireNonNull(audits);
+        this.auditWriter =
+                Objects.requireNonNull(auditWriter);
 
         this.lifecycleEvents =
                 Objects.requireNonNull(lifecycleEvents);
@@ -1020,7 +1020,7 @@ public class DistributedWorkerResultApplicationService {
 
         audit.setMetadata(metadata);
 
-        audits.save(audit);
+        auditWriter.append(audit);
     }
 
     private static void requireSingleUpdate(

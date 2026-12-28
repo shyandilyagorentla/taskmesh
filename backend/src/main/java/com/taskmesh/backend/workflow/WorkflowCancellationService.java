@@ -3,7 +3,7 @@ package com.taskmesh.backend.workflow;
 import com.taskmesh.backend.entity.AuditLog;
 import com.taskmesh.backend.entity.JobExecution;
 import com.taskmesh.backend.event.LifecycleEventService;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.common.domain.AuditActorType;
 import com.taskmesh.common.domain.AuditOutcome;
@@ -31,21 +31,21 @@ public class WorkflowCancellationService {
 
     private final JdbcTemplate jdbc;
     private final WorkflowRepository workflows;
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
     private final LifecycleEventService lifecycleEvents;
     private final EntityManager entityManager;
 
     public WorkflowCancellationService(
             JdbcTemplate jdbc,
             WorkflowRepository workflows,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             LifecycleEventService lifecycleEvents,
             EntityManager entityManager
     ) {
 
         this.jdbc = Objects.requireNonNull(jdbc);
         this.workflows = Objects.requireNonNull(workflows);
-        this.audits = Objects.requireNonNull(audits);
+        this.auditWriter = Objects.requireNonNull(auditWriter);
         this.lifecycleEvents = Objects.requireNonNull(lifecycleEvents);
         this.entityManager = Objects.requireNonNull(entityManager);
     }
@@ -550,7 +550,7 @@ public class WorkflowCancellationService {
         audit.setNewState(current);
         audit.setMetadata(metadata);
 
-        audits.save(audit);
+        auditWriter.append(audit);
     }
 
     private void validateTransaction(long runId) {

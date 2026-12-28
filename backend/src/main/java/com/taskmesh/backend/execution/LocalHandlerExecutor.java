@@ -7,6 +7,7 @@ import com.taskmesh.common.execution.JobHandlerRegistry;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletionStage;
 
 public final class LocalHandlerExecutor
         implements AutoCloseable {
@@ -55,6 +56,11 @@ public final class LocalHandlerExecutor
 
             this.reservation =
                     Objects.requireNonNull(reservation);
+        }
+
+        public CompletionStage<Void> released() {
+
+            return reservation.released();
         }
 
         @Override

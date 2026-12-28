@@ -98,7 +98,9 @@ public class WorkerInternalSecurityConfig {
                                         "/api/internal/workers/assignments/receipt",
                                         "/api/internal/workers/assignments/claim-next",
                                         "/api/internal/workers/results/receipt",
-                                        "/api/internal/workers/heartbeat"
+                                        "/api/internal/workers/logs/receipt",
+                                        "/api/internal/workers/heartbeat",
+                                        "/api/internal/workers/cancellations/poll"
                                 )
                                 .hasRole("WORKER")
                                 .anyRequest()

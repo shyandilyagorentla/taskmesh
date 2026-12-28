@@ -55,7 +55,9 @@ public final class WorkerHeartbeatHttpClient
 
         ACCEPTED,
 
-        DUPLICATE
+        DUPLICATE,
+
+        DRAIN_REQUIRED
     }
 
     public enum FailureReason {
@@ -65,6 +67,8 @@ public final class WorkerHeartbeatHttpClient
         INVALID_SNAPSHOT,
 
         HTTP_REJECTED,
+
+        DRAIN_REQUIRED,
 
         INVALID_ACKNOWLEDGEMENT,
 
@@ -365,6 +369,37 @@ public final class WorkerHeartbeatHttpClient
                     );
                 }
 
+                if (lastStatus == 409) {
+
+                    var notification =
+                            validateAcknowledgement(
+                                    response,
+                                    snapshot
+                            );
+
+                    if (notification
+                            != Disposition.DRAIN_REQUIRED) {
+
+                        throw failure(
+                                FailureReason.HTTP_REJECTED,
+                                lastStatus
+                        );
+                    }
+
+                    /*
+                     * Do not count this notification
+                     * as a successful heartbeat.
+                     *
+                     * The runtime will handle this
+                     * typed control signal.
+                     */
+
+                    throw failure(
+                            FailureReason.DRAIN_REQUIRED,
+                            lastStatus
+                    );
+                }
+
                 if (!RETRYABLE_STATUSES.contains(
                         lastStatus
                 )) {
@@ -551,6 +586,22 @@ public final class WorkerHeartbeatHttpClient
             Object disposition =
                     fields.get("disposition");
 
+            if (response.statusCode() == 409) {
+
+                if ("DRAIN_REQUIRED".equals(disposition)
+                        && snapshot.acceptingWork()) {
+
+                    return Disposition.DRAIN_REQUIRED;
+                }
+
+                throw new IllegalArgumentException();
+            }
+
+            if (response.statusCode() != 200) {
+
+                throw new IllegalArgumentException();
+            }
+
             if ("ACCEPTED".equals(disposition)) {
 
                 return Disposition.ACCEPTED;
@@ -566,8 +617,11 @@ public final class WorkerHeartbeatHttpClient
         } catch (IOException | RuntimeException exception) {
 
             throw failure(
-                    FailureReason.INVALID_ACKNOWLEDGEMENT,
-                    200
+                    response.statusCode() == 409
+                            ? FailureReason.HTTP_REJECTED
+                            : FailureReason.INVALID_ACKNOWLEDGEMENT,
+
+                    response.statusCode()
             );
         }
     }

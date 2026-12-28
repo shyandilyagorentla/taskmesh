@@ -152,6 +152,290 @@ class WorkerExecutionCoordinatorTest {
         );
     }
 
+
+    @Test
+    void shouldPreserveInFlightClaimAndHandlerDuringGracefulDrain()
+            throws Exception {
+
+        var pending = new WorkerPendingResults(2);
+
+        var claimEntered = new CountDownLatch(1);
+
+        var releaseClaim = new CountDownLatch(1);
+
+        var handlerEntered = new CountDownLatch(1);
+
+        var releaseHandler = new CountDownLatch(1);
+
+        var executor =
+                java.util.concurrent.Executors
+                        .newFixedThreadPool(2);
+
+        try (var engine = engine(context -> {
+
+            handlerEntered.countDown();
+
+            try {
+
+                if (!releaseHandler.await(
+                        10,
+                        TimeUnit.SECONDS
+                )) {
+
+                    throw new IllegalStateException(
+                            "Handler release timed out"
+                    );
+                }
+
+            } catch (InterruptedException exception) {
+
+                Thread.currentThread().interrupt();
+
+                throw new IllegalStateException(
+                        "Handler interrupted",
+                        exception
+                );
+            }
+
+            return success();
+
+        })) {
+
+            var coordinator = coordinator(
+                    engine,
+                    pending,
+                    result -> DURABLY_RECEIVED
+            );
+
+            var lifecycle =
+                    org.mockito.Mockito.mock(
+                            com.taskmesh.worker.registration
+                                    .WorkerLifecycleRuntime.class
+                    );
+
+            org.mockito.Mockito.when(
+                    lifecycle.isOnline()
+            ).thenReturn(true);
+
+            var retryRuntime =
+                    org.mockito.Mockito.mock(
+                            WorkerResultRetryRuntime.class
+                    );
+
+            var runtime = new WorkerExecutionRuntime(
+                    engine,
+                    pending,
+                    coordinator,
+                    retryRuntime,
+                    lifecycle
+            );
+
+            runtime.run(null);
+
+            var owned = grant(31L);
+
+            var claimed = executor.submit(
+                    () -> runtime.claimAndExecute(() -> {
+
+                        claimEntered.countDown();
+
+                        try {
+
+                            if (!releaseClaim.await(
+                                    10,
+                                    TimeUnit.SECONDS
+                            )) {
+
+                                throw new IllegalStateException(
+                                        "Claim release timed out"
+                                );
+                            }
+
+                        } catch (InterruptedException exception) {
+
+                            Thread.currentThread().interrupt();
+
+                            throw new IllegalStateException(
+                                    "Claim interrupted",
+                                    exception
+                            );
+                        }
+
+                        return java.util.Optional.of(owned);
+                    })
+            );
+
+            assertTrue(
+                    claimEntered.await(
+                            5,
+                            TimeUnit.SECONDS
+                    )
+            );
+
+            var draining = executor.submit(
+                    runtime::beginDrain
+            );
+
+            long deadline =
+                    System.nanoTime()
+                            + TimeUnit.SECONDS.toNanos(5);
+
+            while (!runtime.isDraining()
+                    && System.nanoTime() < deadline) {
+
+                Thread.sleep(5);
+            }
+
+            assertTrue(runtime.isDraining());
+
+            assertFalse(runtime.isAccepting());
+
+            /*
+             * Drain must wait before closing the
+             * result reservation buffer.
+             */
+
+            assertFalse(draining.isDone());
+
+            assertTrue(
+                    pending.snapshot().accepting()
+            );
+
+            assertTrue(
+                    runtime.claimAndExecute(() -> {
+
+                        fail("A new HTTP claim was attempted");
+
+                        return java.util.Optional.empty();
+
+                    }).isEmpty()
+            );
+
+            assertTrue(
+                    runtime.execute(
+                            grant(32L)
+                    ).isEmpty()
+            );
+
+            releaseClaim.countDown();
+
+            assertTrue(
+                    handlerEntered.await(
+                            5,
+                            TimeUnit.SECONDS
+                    )
+            );
+
+            draining.get(
+                    5,
+                    TimeUnit.SECONDS
+            );
+
+            assertFalse(runtime.isAccepting());
+
+            assertFalse(engine.isShutdown());
+
+            assertFalse(
+                    pending.snapshot().accepting()
+            );
+
+            assertFalse(
+                    runtime.capacitySnapshot()
+                            .acceptingWork()
+            );
+
+            assertEquals(
+                    1,
+                    runtime.capacitySnapshot()
+                            .occupiedExecutionSlots()
+            );
+
+            assertEquals(
+                    1,
+                    pending.snapshot().reserved()
+            );
+
+            /*
+             * Even direct coordinator calls cannot
+             * bypass the graceful drain gate.
+             */
+
+            assertTrue(
+                    coordinator.claimAndExecute(() -> {
+
+                        fail("Coordinator admitted a new claim");
+
+                        return java.util.Optional.empty();
+
+                    }).isEmpty()
+            );
+
+            assertTrue(
+                    coordinator.execute(
+                            grant(33L)
+                    ).isEmpty()
+            );
+
+            runtime.beginDrain();
+
+            assertFalse(claimed.isDone());
+
+            assertEquals(1, handlerCalls.get());
+
+            releaseHandler.countDown();
+
+            var result = claimed.get(
+                    5,
+                    TimeUnit.SECONDS
+            ).orElseThrow();
+
+            assertTrue(result.matchesGrant(owned));
+
+            assertTrue(result.outcome().successful());
+
+            awaitReady(pending);
+
+            assertEquals(
+                    ACKNOWLEDGED,
+                    coordinator.tryReport(31L)
+            );
+
+            assertTrue(pending.isDrained());
+
+            assertFalse(runtime.isAccepting());
+
+            assertEquals(1, handlerCalls.get());
+
+            org.mockito.Mockito.verify(
+                    retryRuntime
+            ).start();
+
+            org.mockito.Mockito.verify(
+                    retryRuntime,
+                    org.mockito.Mockito.never()
+            ).stop(
+                    org.mockito.Mockito.any(
+                            java.time.Duration.class
+                    )
+            );
+
+        } finally {
+
+            releaseClaim.countDown();
+
+            releaseHandler.countDown();
+
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(
+                            5,
+                            TimeUnit.SECONDS
+                    )
+            );
+        }
+    }
+
     @Test
     void shouldExecuteRetainAndAcknowledgeResult()
             throws Exception {
@@ -680,6 +964,290 @@ class WorkerExecutionCoordinatorTest {
             assertTrue(
                     result.matchesGrant(grant)
             );
+        }
+    }
+
+    @Test
+    void shouldCollectDiagnosticsAfterResultReservationCompletes() {
+
+        var pending = new WorkerPendingResults(2);
+
+        var buffer = new WorkerExecutionLogBuffer(2);
+
+        try (var engine = engine(context -> success())) {
+
+            var coordinator = new WorkerExecutionCoordinator(
+
+                    engine,
+
+                    pending,
+
+                    result -> DURABLY_RECEIVED,
+
+                    Clock.fixed(NOW, ZoneOffset.UTC),
+
+                    buffer
+            );
+
+            var grant = grant(101L);
+
+            var result = coordinator.execute(grant)
+                    .orElseThrow();
+
+            assertEquals(1, handlerCalls.get());
+
+            assertEquals(
+                    ExecutionStatus.SUCCEEDED,
+                    result.status()
+            );
+
+            assertEquals(
+                    List.of(result),
+                    pending.readyReports()
+            );
+
+            var batch = buffer.peek().orElseThrow();
+
+            assertEquals(
+                    grant.executionId(),
+                    batch.executionId()
+            );
+
+            assertEquals(
+                    grant.attemptId(),
+                    batch.attemptId()
+            );
+
+            assertEquals(2, batch.logs().size());
+        }
+    }
+
+    @Test
+    void shouldPreserveReadyResultWhenDiagnosticBufferIsFull() {
+
+        var pending = new WorkerPendingResults(2);
+
+        var buffer = new WorkerExecutionLogBuffer(1);
+
+        var existing = grant(101L);
+
+        assertTrue(buffer.offer(
+
+                existing,
+
+                WorkerExecutionResult.fromGrant(
+
+                        UUID.randomUUID(),
+
+                        existing,
+
+                        NOW,
+
+                        HandlerExecutionOutcome.success(
+                                success()
+                        )
+                )
+        ));
+
+        var previousBatch = buffer.peek().orElseThrow();
+
+        try (var engine = engine(context -> success())) {
+
+            var coordinator = new WorkerExecutionCoordinator(
+
+                    engine,
+
+                    pending,
+
+                    result -> DURABLY_RECEIVED,
+
+                    Clock.fixed(NOW, ZoneOffset.UTC),
+
+                    buffer
+            );
+
+            var result = coordinator.execute(grant(102L))
+                    .orElseThrow();
+
+            assertEquals(1, handlerCalls.get());
+
+            assertEquals(
+                    ExecutionStatus.SUCCEEDED,
+                    result.status()
+            );
+
+            assertEquals(
+                    List.of(result),
+                    pending.readyReports()
+            );
+
+            assertSame(
+                    previousBatch,
+                    buffer.peek().orElseThrow()
+            );
+
+            assertEquals(
+                    1L,
+                    buffer.snapshot().droppedBatches()
+            );
+        }
+    }
+
+    @Test
+    void shouldPreserveReadyResultWhenDiagnosticCollectionThrows() {
+
+        var pending = new WorkerPendingResults(2);
+
+        var buffer = org.mockito.Mockito.mock(
+                WorkerExecutionLogBuffer.class
+        );
+
+        org.mockito.Mockito.when(
+
+                buffer.offer(
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()
+                )
+
+        ).thenThrow(
+
+                new IllegalStateException(
+                        "Diagnostic test failure"
+                )
+        );
+
+        try (var engine = engine(context -> success())) {
+
+            var coordinator = new WorkerExecutionCoordinator(
+
+                    engine,
+
+                    pending,
+
+                    result -> DURABLY_RECEIVED,
+
+                    Clock.fixed(NOW, ZoneOffset.UTC),
+
+                    buffer
+            );
+
+            var grant = grant(103L);
+
+            var result = coordinator.execute(grant)
+                    .orElseThrow();
+
+            assertEquals(1, handlerCalls.get());
+
+            assertEquals(
+                    ExecutionStatus.SUCCEEDED,
+                    result.status()
+            );
+
+            assertEquals(
+                    List.of(result),
+                    pending.readyReports()
+            );
+
+            org.mockito.Mockito.verify(buffer)
+                    .offer(grant, result);
+        }
+    }
+
+    @Test
+    void shouldTrackCollectorAfterResultReservationCompletion()
+            throws Exception {
+
+        var pending = new WorkerPendingResults(2);
+
+        var buffer = org.mockito.Mockito.mock(
+                WorkerExecutionLogBuffer.class
+        );
+
+        var entered = new java.util.concurrent.CountDownLatch(1);
+
+        var release = new java.util.concurrent.CountDownLatch(1);
+
+        org.mockito.Mockito.when(
+                buffer.offer(
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()
+                )
+        ).thenAnswer(invocation -> {
+
+            entered.countDown();
+
+            if (!release.await(
+                    5,
+                    java.util.concurrent.TimeUnit.SECONDS
+            )) {
+
+                throw new IllegalStateException(
+                        "Controlled collector timed out"
+                );
+            }
+
+            return true;
+        });
+
+        try (var engine = engine(context -> success())) {
+
+            var coordinator = new WorkerExecutionCoordinator(
+                    engine,
+                    pending,
+                    result -> DURABLY_RECEIVED,
+                    Clock.fixed(NOW, ZoneOffset.UTC),
+                    buffer
+            );
+
+            try (var executor =
+                    java.util.concurrent.Executors
+                            .newVirtualThreadPerTaskExecutor()) {
+
+                var future = executor.submit(
+                        () -> coordinator.execute(grant(101L))
+                );
+
+                try {
+
+                    assertTrue(
+                            entered.await(
+                                    5,
+                                    java.util.concurrent.TimeUnit.SECONDS
+                            )
+                    );
+
+                    assertTrue(
+                            coordinator.hasPendingDiagnosticCollectors()
+                    );
+
+                    assertEquals(
+                            1,
+                            pending.readyReports().size()
+                    );
+
+                    coordinator.beginDrain();
+
+                    assertTrue(
+                            coordinator.execute(grant(102L))
+                                    .isEmpty()
+                    );
+
+                } finally {
+
+                    release.countDown();
+                }
+
+                assertTrue(
+                        future.get(
+                                5,
+                                java.util.concurrent.TimeUnit.SECONDS
+                        ).isPresent()
+                );
+
+                assertFalse(
+                        coordinator.hasPendingDiagnosticCollectors()
+                );
+            }
         }
     }
 }

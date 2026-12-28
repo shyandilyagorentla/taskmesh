@@ -5,7 +5,7 @@ import com.taskmesh.backend.event.LifecycleEventService;
 import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobExecution;
 
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 
 import com.taskmesh.common.domain.*;
@@ -32,7 +32,7 @@ public class ExecutionLifecycleService {
 
     private final JobExecutionRepository executionRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -42,13 +42,13 @@ public class ExecutionLifecycleService {
             LifecycleEventService lifecycleEvents,
             EntityManager entityManager,
             JobExecutionRepository executionRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             ExecutionQueueAdmissionPolicy admission
     ) {
 
         this.entityManager = entityManager;
         this.executionRepository = executionRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.lifecycleEvents = lifecycleEvents;
 
         this.admission = java.util.Objects.requireNonNull(admission);
@@ -677,7 +677,7 @@ public class ExecutionLifecycleService {
                 Map.of("jobId", execution.getJobId())
         );
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendExecution(
                 EventType.valueOf(action),

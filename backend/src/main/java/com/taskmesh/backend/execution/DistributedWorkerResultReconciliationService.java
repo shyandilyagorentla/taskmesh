@@ -1,7 +1,7 @@
 package com.taskmesh.backend.execution;
 
 import com.taskmesh.backend.entity.AuditLog;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 
 import com.taskmesh.backend.execution
         .DistributedWorkerResultDiscoveryService.Candidate;
@@ -298,20 +298,20 @@ public class DistributedWorkerResultReconciliationService {
 
     private final JdbcTemplate jdbc;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final EntityManager entityManager;
 
     public DistributedWorkerResultReconciliationService(
             JdbcTemplate jdbc,
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
             EntityManager entityManager
     ) {
 
         this.jdbc = Objects.requireNonNull(jdbc);
 
-        this.audits =
-                Objects.requireNonNull(audits);
+        this.auditWriter =
+                Objects.requireNonNull(auditWriter);
 
         this.entityManager =
                 Objects.requireNonNull(entityManager);
@@ -596,7 +596,7 @@ public class DistributedWorkerResultReconciliationService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
 
         entityManager.flush();
 

@@ -184,6 +184,95 @@ class WorkerHeartbeatControllerTest {
                 .content(json);
     }
 
+
+    @Test
+    void shouldReturnIdentityBoundDrainNotification()
+            throws Exception {
+
+        when(service.receive(
+                WORKER,
+                expectedSnapshot()
+        )).thenThrow(
+                new WorkerHeartbeatService
+                        .HeartbeatRejectedException(
+                                WorkerHeartbeatService
+                                        .RejectionReason
+                                        .DRAINING_WORKER_ACCEPTING_WORK
+                        )
+        );
+
+        mvc.perform(request(JSON))
+
+                .andExpect(status().isConflict())
+
+                .andExpect(header().string(
+                        "Cache-Control",
+                        "no-store"
+                ))
+
+                .andExpect(jsonPath("$.workerId")
+                        .value(WORKER))
+
+                .andExpect(jsonPath("$.workerInstanceId")
+                        .value(INSTANCE_ID.toString()))
+
+                .andExpect(jsonPath("$.heartbeatSequence")
+                        .value(42))
+
+                .andExpect(jsonPath("$.disposition")
+                        .value("DRAIN_REQUIRED"));
+
+        verify(service).receive(
+                WORKER,
+                expectedSnapshot()
+        );
+    }
+
+    @Test
+    void shouldNotSignalDrainForUnrelatedHeartbeatConflicts()
+            throws Exception {
+
+        for (var reason : List.of(
+                WorkerHeartbeatService.RejectionReason
+                        .STALE_INSTANCE,
+
+                WorkerHeartbeatService.RejectionReason
+                        .INVALID_WORKER_STATUS,
+
+                WorkerHeartbeatService.RejectionReason
+                        .CAPACITY_MISMATCH
+        )) {
+
+            org.mockito.Mockito.doThrow(
+                    new WorkerHeartbeatService
+                            .HeartbeatRejectedException(reason)
+            ).when(service).receive(
+                    WORKER,
+                    expectedSnapshot()
+            );
+
+            mvc.perform(request(JSON))
+
+                    .andExpect(status().isConflict())
+
+                    .andExpect(content().string(""));
+        }
+
+        reset(service);
+
+        when(service.receive(
+                WORKER,
+                expectedSnapshot()
+        )).thenReturn(STALE);
+
+        mvc.perform(request(JSON))
+
+                .andExpect(status().isConflict())
+
+                .andExpect(jsonPath("$.disposition")
+                        .value("STALE"));
+    }
+
     @Test
     void shouldAcceptAuthenticatedHeartbeat()
             throws Exception {

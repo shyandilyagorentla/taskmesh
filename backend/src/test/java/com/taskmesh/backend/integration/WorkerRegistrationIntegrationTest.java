@@ -681,6 +681,96 @@ class WorkerRegistrationIntegrationTest {
         ).andExpect(status().isConflict());
     }
 
+
+    @Test
+    void shouldRetireIdleDrainingWorkerIdempotently()
+            throws Exception {
+
+        UUID instanceId = UUID.randomUUID();
+
+        registerA(instanceId);
+
+        mvc.perform(
+                lifecycleRequest("ready", instanceId)
+        ).andExpect(status().isOk());
+
+        assertEquals(
+                1,
+                jdbcTemplate.update(
+                        """
+                        UPDATE workers
+                        SET status = 'DRAINING',
+                            version = version + 1
+                        WHERE worker_id = ?
+                        """,
+                        WORKER_A
+                )
+        );
+
+        var before = repository.findByWorkerId(
+                WORKER_A
+        ).orElseThrow();
+
+        mvc.perform(
+                lifecycleRequest(
+                        "offline",
+                        UUID.randomUUID()
+                )
+        ).andExpect(status().isConflict());
+
+        mvc.perform(
+                lifecycleRequest("offline", instanceId)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status")
+                        .value("OFFLINE"));
+
+        var retired = repository.findByWorkerId(
+                WORKER_A
+        ).orElseThrow();
+
+        assertEquals(
+                WorkerStatus.OFFLINE,
+                retired.getStatus()
+        );
+
+        assertEquals(
+                before.getVersion() + 1,
+                retired.getVersion()
+        );
+
+        assertEquals(
+                instanceId,
+                retired.getInstanceId()
+        );
+
+        assertNotNull(
+                retired.getDisconnectedAt()
+        );
+
+        mvc.perform(
+                lifecycleRequest("offline", instanceId)
+        ).andExpect(status().isOk());
+
+        var repeated = repository.findByWorkerId(
+                WORKER_A
+        ).orElseThrow();
+
+        assertEquals(
+                retired.getVersion(),
+                repeated.getVersion()
+        );
+
+        assertEquals(
+                retired.getDisconnectedAt(),
+                repeated.getDisconnectedAt()
+        );
+
+        mvc.perform(
+                lifecycleRequest("ready", instanceId)
+        ).andExpect(status().isConflict());
+    }
+
     @Test
     void shouldRejectShutdownWhileWorkerHasActiveJobs()
             throws Exception {

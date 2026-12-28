@@ -59,6 +59,36 @@ public class ExecutionController {
         return executionService.getById(executionId);
     }
 
+    @PostMapping("/api/executions/{executionId}/retry")
+    public ExecutionResponse retry(
+            @PathVariable UUID executionId,
+            @Valid @RequestBody ManualRetryRequest request
+    ) {
+
+        return executionService.retry(
+                executionId,
+                request
+        );
+    }
+
+    @PostMapping(
+            "/api/admin/jobs/{jobId}/executions/cancel"
+    )
+    public AdminCancellationResponse cancelBatch(
+
+            @PathVariable Long jobId,
+
+            @Valid @RequestBody
+            AdminCancellationRequest request
+
+    ) {
+
+        return executionService.cancelBatch(
+                jobId,
+                request
+        );
+    }
+
     @PostMapping("/api/executions/{executionId}/cancel")
     public ExecutionResponse cancel(
             @PathVariable UUID executionId,

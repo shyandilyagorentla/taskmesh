@@ -136,6 +136,214 @@ class WorkerHeartbeatRuntimeTest {
                 );
     }
 
+
+    @Test
+    void shouldBeginDrainAndPublishClosedAdmission()
+            throws Exception {
+
+        var calls = new AtomicInteger();
+
+        doAnswer(invocation -> {
+
+            when(executionRuntime.capacitySnapshot())
+                    .thenReturn(
+                            new WorkerExecutionRuntime
+                                    .CapacitySnapshot(
+                                            1,
+                                            8,
+                                            2,
+                                            false
+                                    )
+                    );
+
+            return null;
+
+        }).when(executionRuntime).beginDrain();
+
+        doAnswer(invocation -> {
+
+            published.add(
+                    invocation.getArgument(0)
+            );
+
+            if (calls.incrementAndGet() == 1) {
+
+                throw new WorkerHeartbeatHttpClient
+                        .HeartbeatException(
+                                WorkerHeartbeatHttpClient
+                                        .FailureReason.DRAIN_REQUIRED,
+                                409
+                        );
+            }
+
+            return ACCEPTED;
+
+        }).when(client).publish(any());
+
+        createRuntime(1);
+
+        runtime.start();
+
+        awaitSuccesses(1);
+
+        verify(executionRuntime, times(1))
+                .beginDrain();
+
+        assertTrue(
+                published.getFirst()
+                        .acceptingWork()
+        );
+
+        var acknowledged = published.get(1);
+
+        assertFalse(
+                acknowledged.acceptingWork()
+        );
+
+        assertEquals(
+                2L,
+                acknowledged.heartbeatSequence()
+        );
+
+        assertEquals(
+                1,
+                acknowledged.occupiedExecutionSlots()
+        );
+
+        assertEquals(
+                2,
+                acknowledged.occupiedPendingResultSlots()
+        );
+
+        assertEquals(
+                1L,
+                runtime.statistics().failedPublications()
+        );
+
+        assertTrue(runtime.isRunning());
+
+        assertEquals(
+                acknowledged.heartbeatSequence(),
+
+                runtime.statistics()
+                        .lastAcknowledgedSequence()
+        );
+    }
+
+    @Test
+    void shouldNotBeginDrainForOrdinaryHeartbeatConflict()
+            throws Exception {
+
+        var calls = new AtomicInteger();
+
+        doAnswer(invocation -> {
+
+            published.add(
+                    invocation.getArgument(0)
+            );
+
+            if (calls.incrementAndGet() == 1) {
+
+                throw new WorkerHeartbeatHttpClient
+                        .HeartbeatException(
+                                HTTP_REJECTED,
+                                409
+                        );
+            }
+
+            return ACCEPTED;
+
+        }).when(client).publish(any());
+
+        createRuntime(1);
+
+        runtime.start();
+
+        awaitSuccesses(1);
+
+        verify(executionRuntime, never())
+                .beginDrain();
+
+        assertTrue(
+                published.getFirst()
+                        .acceptingWork()
+        );
+
+        assertTrue(
+                published.get(1)
+                        .acceptingWork()
+        );
+
+        assertEquals(
+                1L,
+                runtime.statistics().failedPublications()
+        );
+    }
+
+
+    @Test
+    void shouldStopPublishingAfterAcknowledgedDrainCompletion()
+            throws Exception {
+
+        var completed =
+                new java.util.concurrent.atomic.AtomicBoolean();
+
+        when(executionRuntime.isDrainCompleted())
+                .thenAnswer(
+                        invocation -> completed.get()
+                );
+
+        when(executionRuntime.capacitySnapshot())
+                .thenReturn(
+                        new WorkerExecutionRuntime
+                                .CapacitySnapshot(
+                                        0,
+                                        8,
+                                        0,
+                                        false
+                                )
+                );
+
+        when(executionRuntime.tryCompleteDrain())
+                .thenAnswer(invocation -> {
+
+                    completed.set(true);
+
+                    return true;
+                });
+
+        createRuntime(1);
+
+        runtime.start();
+
+        awaitCondition(completed::get);
+
+        assertEquals(
+                1L,
+                runtime.statistics()
+                        .successfulPublications()
+        );
+
+        verify(executionRuntime, times(1))
+                .tryCompleteDrain();
+
+        assertEquals(1, published.size());
+
+        assertFalse(
+                published.getFirst().acceptingWork()
+        );
+
+        assertTrue(
+                runtime.stop(Duration.ofSeconds(5))
+        );
+
+        // No final heartbeat after durable retirement.
+
+        assertEquals(1, published.size());
+
+        verify(client, times(1)).publish(any());
+    }
+
     @Test
     void shouldPublishImmediatelyAndContinuePeriodically()
             throws Exception {

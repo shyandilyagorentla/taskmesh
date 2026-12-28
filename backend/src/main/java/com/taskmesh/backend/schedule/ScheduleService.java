@@ -9,12 +9,13 @@ import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobSchedule;
 
 import com.taskmesh.backend.repository.AppUserRepository;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobScheduleRepository;
 
 import com.taskmesh.common.domain.*;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityNotFoundException;
 import jakarta.persistence.LockModeType;
 
 import org.springframework.data.domain.Page;
@@ -26,6 +27,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -49,7 +51,7 @@ public class ScheduleService {
 
     private final AppUserRepository userRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -61,29 +63,37 @@ public class ScheduleService {
             LifecycleEventService lifecycleEvents,
             JobScheduleRepository scheduleRepository,
             AppUserRepository userRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             EntityManager entityManager,
             ScheduleResumptionCalculator resumptionCalculator
     ) {
 
         this.scheduleRepository = scheduleRepository;
         this.userRepository = userRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.lifecycleEvents = lifecycleEvents;
         this.entityManager = entityManager;
         this.resumptionCalculator = resumptionCalculator;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public ScheduleResponse create(
             Long jobId,
             ScheduleConfigRequest request
     ) {
 
-        AppUser actor = currentActor();
+        AppUser actor = requireLockedWriteActor();
 
-        requireWritePermission(actor);
+        if (jobId == null || jobId <= 0) {
+
+            throw ScheduleApiException.invalidQuery();
+        }
+
+        if (request == null) {
+
+            throw ScheduleApiException.invalidConfiguration();
+        }
 
         Job job = findJob(actor, jobId, true);
 
@@ -171,16 +181,26 @@ public class ScheduleService {
         );
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public ScheduleResponse update(
             Long scheduleId,
             UpdateScheduleRequest request
     ) {
 
-        AppUser actor = currentActor();
+        AppUser actor = requireLockedWriteActor();
 
-        requireWritePermission(actor);
+        if (request == null
+
+                || request.configuration() == null) {
+
+            throw ScheduleApiException.invalidQuery();
+        }
+
+        requireValidIdentityAndVersion(
+                scheduleId,
+                request.expectedVersion()
+        );
 
         JobSchedule schedule = findSchedule(scheduleId);
 
@@ -190,10 +210,7 @@ public class ScheduleService {
 
         requireNotArchived(job);
 
-        entityManager.refresh(
-                schedule,
-                LockModeType.PESSIMISTIC_WRITE
-        );
+        lockSchedule(job, schedule);
 
         requireVersion(
                 schedule,
@@ -232,7 +249,7 @@ public class ScheduleService {
         return toResponse(updated);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @PreAuthorize("hasAnyRole('ADMIN', 'OPERATOR')")
     public ScheduleResponse transition(
             Long scheduleId,
@@ -240,9 +257,26 @@ public class ScheduleService {
             ScheduleLifecycleRequest request
     ) {
 
-        AppUser actor = currentActor();
+        AppUser actor = requireLockedWriteActor();
 
-        requireWritePermission(actor);
+        if (request == null || action == null) {
+
+            throw ScheduleApiException.invalidQuery();
+        }
+
+        requireValidIdentityAndVersion(
+                scheduleId,
+                request.expectedVersion()
+        );
+
+        if (!"pause".equals(action)
+
+                && !"resume".equals(action)
+
+                && !"cancel".equals(action)) {
+
+            throw ScheduleApiException.invalidTransition();
+        }
 
         JobSchedule schedule = findSchedule(scheduleId);
 
@@ -250,10 +284,7 @@ public class ScheduleService {
                 actor, schedule.getJobId(), true
         );
 
-        entityManager.refresh(
-                schedule,
-                LockModeType.PESSIMISTIC_WRITE
-        );
+        lockSchedule(job, schedule);
 
         requireVersion(
                 schedule,
@@ -347,6 +378,23 @@ public class ScheduleService {
         return toResponse(updated);
     }
 
+    private void requireValidIdentityAndVersion(
+            Long scheduleId,
+            Long expectedVersion
+    ) {
+
+        if (scheduleId == null
+
+                || scheduleId <= 0
+
+                || expectedVersion == null
+
+                || expectedVersion < 0) {
+
+            throw ScheduleApiException.invalidQuery();
+        }
+    }
+
     private AppUser currentActor() {
 
         var authentication = SecurityContextHolder
@@ -380,6 +428,36 @@ public class ScheduleService {
                 );
     }
 
+    /**
+     * Retain the authenticated account lock until the
+     * complete schedule operation commits or rolls back.
+     */
+    private AppUser requireLockedWriteActor() {
+
+        AppUser actor = currentActor();
+
+        try {
+
+            entityManager.refresh(
+                    actor,
+                    LockModeType.PESSIMISTIC_READ
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw ScheduleApiException.forbidden();
+        }
+
+        if (!actor.isEnabled()) {
+
+            throw ScheduleApiException.forbidden();
+        }
+
+        requireWritePermission(actor);
+
+        return actor;
+    }
+
     private void requireWritePermission(AppUser actor) {
 
         if (actor.getRole() != UserRole.ADMIN
@@ -406,6 +484,21 @@ public class ScheduleService {
                         jobId
                 );
 
+        if (lock && job != null) {
+
+            try {
+
+                entityManager.refresh(
+                        job,
+                        LockModeType.PESSIMISTIC_WRITE
+                );
+
+            } catch (EntityNotFoundException exception) {
+
+                throw ScheduleApiException.jobNotFound();
+            }
+        }
+
         if (job == null
                 || (actor.getRole() != UserRole.ADMIN
                     && !actor.getId().equals(
@@ -416,6 +509,32 @@ public class ScheduleService {
         }
 
         return job;
+    }
+
+    private void lockSchedule(
+            Job job,
+            JobSchedule schedule
+    ) {
+
+        try {
+
+            entityManager.refresh(
+                    schedule,
+                    LockModeType.PESSIMISTIC_WRITE
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw ScheduleApiException.notFound();
+        }
+
+        if (!Objects.equals(
+                job.getId(),
+                schedule.getJobId()
+        )) {
+
+            throw ScheduleApiException.notFound();
+        }
     }
 
     private JobSchedule findSchedule(Long scheduleId) {
@@ -557,7 +676,7 @@ public class ScheduleService {
                 Map.of("jobId", schedule.getJobId())
         );
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendSchedule(
                 EventType.valueOf(action),

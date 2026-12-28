@@ -81,6 +81,24 @@ public final class ExecutionApiException extends RuntimeException {
         );
     }
 
+    public static ExecutionApiException retryNotDue() {
+
+        return new ExecutionApiException(
+                HttpStatus.CONFLICT,
+                "EXECUTION_RETRY_NOT_DUE",
+                "Execution retry is not yet due"
+        );
+    }
+
+    public static ExecutionApiException retryUnavailable() {
+
+        return new ExecutionApiException(
+                HttpStatus.CONFLICT,
+                "EXECUTION_RETRY_UNAVAILABLE",
+                "Execution retry cannot currently be advanced"
+        );
+    }
+
     public static ExecutionApiException invalidQuery() {
 
         return new ExecutionApiException(

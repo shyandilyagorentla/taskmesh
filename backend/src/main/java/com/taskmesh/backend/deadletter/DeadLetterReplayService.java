@@ -6,7 +6,7 @@ import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobExecution;
 
 import com.taskmesh.backend.repository.AppUserRepository;
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobExecutionRepository;
 
 import com.taskmesh.backend.event.LifecycleEventService;
@@ -14,6 +14,7 @@ import com.taskmesh.backend.event.LifecycleEventService;
 import com.taskmesh.common.domain.*;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityNotFoundException;
 import jakarta.persistence.LockModeType;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -47,7 +48,7 @@ public class DeadLetterReplayService {
 
     private final AppUserRepository users;
 
-    private final AuditLogRepository audits;
+    private final AuditWriteService auditWriter;
 
     private final LifecycleEventService lifecycleEvents;
 
@@ -64,7 +65,7 @@ public class DeadLetterReplayService {
 
             AppUserRepository users,
 
-            AuditLogRepository audits,
+            AuditWriteService auditWriter,
 
             LifecycleEventService lifecycleEvents,
 
@@ -80,7 +81,7 @@ public class DeadLetterReplayService {
 
         this.users = users;
 
-        this.audits = audits;
+        this.auditWriter = auditWriter;
 
         this.lifecycleEvents = lifecycleEvents;
 
@@ -413,8 +414,8 @@ public class DeadLetterReplayService {
      *
      * Lock order:
      *
-     * request identity -> parent job -> execution
-     * -> dead-letter registry
+     * authenticated account -> request identity
+     * -> parent job -> execution -> dead-letter registry
      *
      * PostgreSQL releases this lock automatically
      * at commit or rollback.
@@ -704,7 +705,7 @@ public class DeadLetterReplayService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
     }
 
     private void recordCreation(
@@ -794,7 +795,7 @@ public class DeadLetterReplayService {
                 )
         );
 
-        audits.save(audit);
+        auditWriter.append(audit);
 
         lifecycleEvents.appendExecution(
 
@@ -894,19 +895,45 @@ public class DeadLetterReplayService {
             throw DeadLetterException.forbidden();
         }
 
-        return users.findById(userId)
-
-                .filter(AppUser::isEnabled)
-
-                .filter(user ->
-
-                        user.getRole() == UserRole.ADMIN
-
-                        || user.getRole() == UserRole.OPERATOR
-                )
-
+        AppUser actor = users.findById(userId)
                 .orElseThrow(
                         DeadLetterException::forbidden
                 );
+
+        /*
+         * Serialize privileged replay authorization
+         * with concurrent account deactivation and
+         * role modification.
+         *
+         * Refresh after obtaining the account lock
+         * to avoid authorizing against stale state.
+         *
+         * The lock is retained until the replay
+         * transaction commits or rolls back.
+         */
+        try {
+
+            entityManager.refresh(
+                    actor,
+                    LockModeType.PESSIMISTIC_READ
+            );
+
+        } catch (EntityNotFoundException exception) {
+
+            throw DeadLetterException.forbidden();
+        }
+
+        if (!actor.isEnabled()
+
+                || (
+                    actor.getRole() != UserRole.ADMIN
+
+                    && actor.getRole() != UserRole.OPERATOR
+                )) {
+
+            throw DeadLetterException.forbidden();
+        }
+
+        return actor;
     }
 }

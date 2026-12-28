@@ -50,6 +50,11 @@ class ExecutionOutboxIntegrationTest
     private ExecutionOutcomeService outcomeService;
 
     @Autowired
+    private com.taskmesh.backend.execution
+            .LocalCancellationMonitor localCancellationMonitor;
+
+
+    @Autowired
     private OutboxEventRepository outboxRepository;
 
     @MockitoSpyBean
@@ -1729,6 +1734,498 @@ class ExecutionOutboxIntegrationTest
             throws Exception {
 
         verifyRetryOutboxFailure(true);
+    }
+
+
+    private JobExecution requestRunningCancellation(
+            JobExecution execution,
+            long expectedVersion
+    ) throws Exception {
+
+        mockMvc.perform(
+                post(
+                        "/api/executions/{id}/cancel",
+                        execution.getExecutionId()
+                )
+                .header(
+                        "Authorization",
+                        "Bearer " + accessToken
+                )
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                        """
+                        {"expectedVersion": %d}
+                        """.formatted(expectedVersion)
+                )
+        )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.status")
+                                .value("CANCEL_REQUESTED")
+                )
+                .andExpect(
+                        jsonPath("$.version")
+                                .value(expectedVersion + 1)
+                );
+
+        return reload(
+                execution.getExecutionId()
+        );
+    }
+
+    private void assertRunningCancellationOutcome(
+            HandlerExecutionOutcome reported
+    ) throws Exception {
+
+        Job job = createStoredJob(
+                JobStatus.ACTIVE
+        );
+
+        JobExecution execution =
+                trigger(job);
+
+        UUID executionId =
+                execution.getExecutionId();
+
+        var claim = enqueueAndClaim(execution);
+
+        JobExecution running =
+                reload(executionId);
+
+        long originalVersion =
+                running.getVersion();
+
+        Instant originalStartedAt =
+                running.getStartedAt();
+
+        assertEquals(
+                TriggerType.MANUAL,
+                running.getTriggerType()
+        );
+
+        assertEquals(
+                ExecutionEngine.LOCAL,
+                running.getExecutionEngine()
+        );
+
+        JobExecution requested =
+                requestRunningCancellation(
+                        running,
+                        originalVersion
+                );
+
+        assertEquals(
+                ExecutionStatus.CANCEL_REQUESTED,
+                requested.getStatus()
+        );
+
+        assertEquals(
+                originalVersion + 1,
+                requested.getVersion()
+        );
+
+        assertEquals(
+                originalStartedAt,
+                requested.getStartedAt()
+        );
+
+        assertEquals(
+                ExecutionEngine.LOCAL,
+                requested.getExecutionEngine()
+        );
+
+        assertEquals(
+                1,
+                requested.getAttemptCount()
+        );
+
+        assertNotNull(
+                requested.getCancellationRequestedAt()
+        );
+
+        assertNull(
+                requested.getCompletedAt()
+        );
+
+        assertNull(
+                requested.getNextRetryAt()
+        );
+
+        assertEvents(
+                executionId,
+                "EXECUTION_CREATED",
+                "EXECUTION_QUEUED",
+                "EXECUTION_STARTED",
+                "EXECUTION_CANCEL_REQUESTED"
+        );
+
+        assertLatestEventMatchesExecution(
+                requested
+        );
+
+        Instant finishedAt =
+                requested.getCancellationRequestedAt()
+                        .plusSeconds(1);
+
+        assertEquals(
+                ExecutionOutcomeService.Result.APPLIED,
+
+                outcomeService.complete(
+                        claim,
+                        reported,
+                        finishedAt
+                )
+        );
+
+        JobExecution cancelled =
+                reload(executionId);
+
+        assertEquals(
+                ExecutionStatus.CANCELLED,
+                cancelled.getStatus()
+        );
+
+        assertEquals(
+                originalVersion + 2,
+                cancelled.getVersion()
+        );
+
+        assertEquals(
+                finishedAt,
+                cancelled.getCompletedAt()
+        );
+
+        assertEquals(
+                requested.getCancellationRequestedAt(),
+                cancelled.getCancellationRequestedAt()
+        );
+
+        assertEquals(
+                originalStartedAt,
+                cancelled.getStartedAt()
+        );
+
+        assertEquals(
+                ExecutionEngine.LOCAL,
+                cancelled.getExecutionEngine()
+        );
+
+        assertEquals(
+                1,
+                cancelled.getAttemptCount()
+        );
+
+        assertNull(
+                cancelled.getNextRetryAt()
+        );
+
+        assertNull(
+                cancelled.getResultPayload()
+        );
+
+        assertEquals(
+                "CANCELLED: Execution cancelled",
+                cancelled.getErrorMessage()
+        );
+
+        assertEvents(
+                executionId,
+                "EXECUTION_CREATED",
+                "EXECUTION_QUEUED",
+                "EXECUTION_STARTED",
+                "EXECUTION_CANCEL_REQUESTED",
+                "EXECUTION_CANCELLED"
+        );
+
+        assertLatestEventMatchesExecution(
+                cancelled
+        );
+
+        assertEquals(
+                5L,
+                countExecutionAudits(executionId)
+        );
+
+        /*
+         * Replaying the original execution result
+         * must not create another terminal event.
+         */
+        assertEquals(
+                ExecutionOutcomeService.Result
+                        .STALE_OR_MISSING,
+
+                outcomeService.complete(
+                        claim,
+                        reported,
+                        finishedAt
+                )
+        );
+
+        assertEquals(
+                5,
+                eventTypes(executionId).size()
+        );
+
+        assertEquals(
+                5L,
+                countExecutionAudits(executionId)
+        );
+    }
+
+    @Test
+    void shouldOverrideSuccessfulManualResultAfterCancellationRequest()
+            throws Exception {
+
+        assertRunningCancellationOutcome(
+                success()
+        );
+    }
+
+    @Test
+    void shouldOverrideManualTimeoutAfterCancellationRequest()
+            throws Exception {
+
+        assertRunningCancellationOutcome(
+                HandlerExecutionOutcome.failure(
+                        JobHandlerException.Code.TIMED_OUT,
+                        "Execution deadline exceeded"
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectDuplicateRunningCancellationRequests()
+            throws Exception {
+
+        Job job = createStoredJob(
+                JobStatus.ACTIVE
+        );
+
+        JobExecution execution =
+                trigger(job);
+
+        UUID executionId =
+                execution.getExecutionId();
+
+        var claim = enqueueAndClaim(execution);
+
+        JobExecution running =
+                reload(executionId);
+
+        long originalVersion =
+                running.getVersion();
+
+        JobExecution requested =
+                requestRunningCancellation(
+                        running,
+                        originalVersion
+                );
+
+        for (long version : new long[] {
+                originalVersion,
+                originalVersion + 1
+        }) {
+
+            String expectedCode =
+                    version == originalVersion
+
+                            ? "EXECUTION_VERSION_CONFLICT"
+
+                            : "INVALID_EXECUTION_TRANSITION";
+
+            mockMvc.perform(
+                    post(
+                            "/api/executions/{id}/cancel",
+                            executionId
+                    )
+                    .header(
+                            "Authorization",
+                            "Bearer " + accessToken
+                    )
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(
+                            """
+                            {"expectedVersion": %d}
+                            """.formatted(version)
+                    )
+            )
+                    .andExpect(status().isConflict())
+                    .andExpect(
+                            jsonPath("$.errorCode")
+                                    .value(expectedCode)
+                    );
+        }
+
+        JobExecution unchanged =
+                reload(executionId);
+
+        assertEquals(
+                ExecutionStatus.CANCEL_REQUESTED,
+                unchanged.getStatus()
+        );
+
+        assertEquals(
+                originalVersion + 1,
+                unchanged.getVersion()
+        );
+
+        assertEquals(
+                requested.getCancellationRequestedAt(),
+                unchanged.getCancellationRequestedAt()
+        );
+
+        assertNull(
+                unchanged.getCompletedAt()
+        );
+
+        assertEquals(
+                4,
+                eventTypes(executionId).size()
+        );
+
+        assertEquals(
+                4L,
+                countExecutionAudits(executionId)
+        );
+
+        assertEquals(
+                ExecutionOutcomeService.Result.APPLIED,
+
+                outcomeService.complete(
+                        claim,
+                        success(),
+                        unchanged.getCancellationRequestedAt()
+                                .plusSeconds(1)
+                )
+        );
+
+        assertEquals(
+                ExecutionStatus.CANCELLED,
+                reload(executionId).getStatus()
+        );
+
+        assertEquals(
+                5,
+                eventTypes(executionId).size()
+        );
+
+        assertEquals(
+                5L,
+                countExecutionAudits(executionId)
+        );
+    }
+
+
+    @Test
+    void shouldDeliverDurableCancellationToLocalControl()
+            throws Exception {
+
+        Job job = createStoredJob(
+                JobStatus.ACTIVE
+        );
+
+        JobExecution execution = trigger(job);
+
+        var claim = enqueueAndClaim(execution);
+
+        JobExecution running = reload(
+                execution.getExecutionId()
+        );
+
+        var control =
+                new com.taskmesh.common.execution
+                        .ExecutionControl(
+                            java.time.Duration.ofSeconds(30)
+                        );
+
+        try (
+                var registration =
+                        localCancellationMonitor.track(
+                                claim,
+                                control
+                        )
+        ) {
+
+            assertFalse(
+                    control.isCancellationRequested()
+            );
+
+            JobExecution requested =
+                    requestRunningCancellation(
+                            running,
+                            running.getVersion()
+                    );
+
+            long deadline = System.nanoTime()
+                    + java.util.concurrent.TimeUnit
+                            .SECONDS.toNanos(5);
+
+            while (
+                    !control.isCancellationRequested()
+
+                    && System.nanoTime() < deadline
+            ) {
+
+                Thread.sleep(25);
+            }
+
+            assertTrue(
+                    control.isCancellationRequested(),
+                    "Durable cancellation was not delivered"
+            );
+
+            assertEquals(
+                    ExecutionStatus.CANCEL_REQUESTED,
+                    reload(
+                            execution.getExecutionId()
+                    ).getStatus()
+            );
+
+            var outcome =
+                    HandlerExecutionOutcome.failure(
+                            JobHandlerException.Code.CANCELLED,
+                            "Execution cancellation requested"
+                    );
+
+            assertEquals(
+                    ExecutionOutcomeService.Result.APPLIED,
+
+                    outcomeService.complete(
+                            claim,
+                            outcome,
+                            requested
+                                    .getCancellationRequestedAt()
+                                    .plusSeconds(1)
+                    )
+            );
+        }
+
+        JobExecution cancelled = reload(
+                execution.getExecutionId()
+        );
+
+        assertEquals(
+                ExecutionStatus.CANCELLED,
+                cancelled.getStatus()
+        );
+
+        assertNull(cancelled.getNextRetryAt());
+
+        assertNull(cancelled.getResultPayload());
+
+        assertEvents(
+                execution.getExecutionId(),
+
+                "EXECUTION_CREATED",
+
+                "EXECUTION_QUEUED",
+
+                "EXECUTION_STARTED",
+
+                "EXECUTION_CANCEL_REQUESTED",
+
+                "EXECUTION_CANCELLED"
+        );
     }
 
 }

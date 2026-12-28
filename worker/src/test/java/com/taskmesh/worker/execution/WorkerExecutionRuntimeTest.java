@@ -85,6 +85,85 @@ class WorkerExecutionRuntimeTest {
         );
     }
 
+
+    @Test
+    void shouldNotRetireBeforeGracefulDrain() {
+
+        var runtime = runtime();
+
+        assertFalse(runtime.tryCompleteDrain());
+
+        runtime.run(null);
+
+        assertFalse(runtime.tryCompleteDrain());
+
+        assertFalse(runtime.isDrainCompleted());
+
+        assertTrue(runtime.isAccepting());
+
+        verify(lifecycle, never())
+                .tryReportDrainedOffline();
+
+        runtime.destroy();
+    }
+
+    @Test
+    void shouldWaitForHandlersAndResultsAndRetryRetirement() {
+
+        var runtime = runtime();
+
+        runtime.run(null);
+
+        runtime.beginDrain();
+
+        when(engine.occupiedSlots())
+                .thenReturn(1);
+
+        assertFalse(runtime.tryCompleteDrain());
+
+        verify(lifecycle, never())
+                .tryReportDrainedOffline();
+
+        when(engine.occupiedSlots())
+                .thenReturn(0);
+
+        when(pending.isDrained())
+                .thenReturn(false);
+
+        assertFalse(runtime.tryCompleteDrain());
+
+        verify(lifecycle, never())
+                .tryReportDrainedOffline();
+
+        when(pending.isDrained())
+                .thenReturn(true);
+
+        when(lifecycle.tryReportDrainedOffline())
+                .thenReturn(false, true);
+
+        assertFalse(runtime.tryCompleteDrain());
+
+        assertFalse(runtime.isDrainCompleted());
+
+        assertFalse(runtime.isAccepting());
+
+        assertTrue(runtime.tryCompleteDrain());
+
+        assertTrue(runtime.isDrainCompleted());
+
+        assertTrue(runtime.tryCompleteDrain());
+
+        verify(lifecycle, times(2))
+                .tryReportDrainedOffline();
+
+        verify(engine, never()).stopAdmission();
+
+        verify(retryRuntime, never())
+                .stop(any(Duration.class));
+
+        runtime.destroy();
+    }
+
     @Test
     void shouldGateExecutionAndStartReportingOnlyOnce() {
 
@@ -359,6 +438,119 @@ class WorkerExecutionRuntimeTest {
         );
 
         ordered.verify(pending).isDrained();
+
+        verify(lifecycle, never())
+                .suppressOfflineNotification();
+    }
+
+    private WorkerExecutionRuntime runtimeWithLogs(
+            WorkerExecutionLogRuntime logs
+    ) {
+
+        return new WorkerExecutionRuntime(
+                engine,
+                pending,
+                coordinator,
+                retryRuntime,
+                lifecycle,
+                Duration.ZERO,
+                Duration.ZERO,
+                Duration.ZERO,
+                Duration.ZERO,
+                logs
+        );
+    }
+
+    @Test
+    void shouldWaitForCollectorsAndDiagnosticDeliveryBeforeRetirement() {
+
+        var logs = mock(WorkerExecutionLogRuntime.class);
+
+        when(logs.snapshot()).thenReturn(
+                new WorkerExecutionLogBuffer.Snapshot(
+                        32, 0, 0
+                )
+        );
+
+        when(logs.stop(any(Duration.class)))
+                .thenReturn(true);
+
+        var runtime = runtimeWithLogs(logs);
+
+        try {
+
+            runtime.run(null);
+            runtime.run(null);
+
+            verify(logs, times(1)).start();
+
+            runtime.beginDrain();
+
+            when(coordinator.hasPendingDiagnosticCollectors())
+                    .thenReturn(true);
+
+            when(logs.isDrained()).thenReturn(true);
+
+            assertFalse(runtime.tryCompleteDrain());
+
+            verify(lifecycle, never())
+                    .tryReportDrainedOffline();
+
+            when(coordinator.hasPendingDiagnosticCollectors())
+                    .thenReturn(false);
+
+            when(logs.isDrained()).thenReturn(false);
+
+            assertFalse(runtime.tryCompleteDrain());
+
+            verify(lifecycle, never())
+                    .tryReportDrainedOffline();
+
+            when(logs.isDrained()).thenReturn(true);
+
+            when(lifecycle.tryReportDrainedOffline())
+                    .thenReturn(true);
+
+            assertTrue(runtime.tryCompleteDrain());
+
+            assertTrue(runtime.isDrainCompleted());
+
+            verify(lifecycle, times(1))
+                    .tryReportDrainedOffline();
+
+        } finally {
+
+            runtime.destroy();
+        }
+
+        verify(logs, times(1)).stop(Duration.ZERO);
+    }
+
+    @Test
+    void shouldStopDiagnosticsWithoutInvalidatingCleanResultShutdown() {
+
+        var logs = mock(WorkerExecutionLogRuntime.class);
+
+        when(logs.isDrained()).thenReturn(true);
+
+        when(logs.snapshot()).thenReturn(
+                new WorkerExecutionLogBuffer.Snapshot(
+                        32, 0, 1
+                )
+        );
+
+        when(logs.stop(any(Duration.class)))
+                .thenReturn(false);
+
+        var runtime = runtimeWithLogs(logs);
+
+        runtime.run(null);
+        runtime.destroy();
+        runtime.destroy();
+
+        verify(logs, times(1)).start();
+
+        verify(logs, times(1)).stop(Duration.ZERO);
 
         verify(lifecycle, never())
                 .suppressOfflineNotification();

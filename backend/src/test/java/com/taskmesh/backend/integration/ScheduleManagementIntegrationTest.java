@@ -3,6 +3,15 @@ package com.taskmesh.backend.integration;
 import com.taskmesh.backend.entity.AppUser;
 import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobSchedule;
+import com.taskmesh.backend.entity.JobExecution;
+
+import com.taskmesh.backend.repository.JobExecutionRepository;
+
+import com.taskmesh.backend.schedule.ScheduledExecutionGenerator;
+import com.taskmesh.backend.schedule.FixedDelayCompletionService;
+import com.taskmesh.backend.schedule.DueSchedulePollingService;
+
+import com.taskmesh.backend.execution.ExecutionLifecycleService;
 
 import com.taskmesh.backend.repository.AppUserRepository;
 import com.taskmesh.backend.repository.JobRepository;
@@ -56,6 +65,21 @@ class ScheduleManagementIntegrationTest {
 
     @Autowired
     private JobScheduleRepository scheduleRepository;
+
+    @Autowired
+    private JobExecutionRepository executionRepository;
+
+    @Autowired
+    private ScheduledExecutionGenerator generator;
+
+    @Autowired
+    private FixedDelayCompletionService completionService;
+
+    @Autowired
+    private DueSchedulePollingService duePolling;
+
+    @Autowired
+    private ExecutionLifecycleService executionLifecycle;
 
     @Autowired
     private JwtService jwtService;
@@ -255,6 +279,1058 @@ class ScheduleManagementIntegrationTest {
                 )
         );
     }
+
+
+    private JobSchedule lifecycleSchedule(
+            AppUser owner,
+            ScheduleType type,
+            Instant start
+    ) {
+
+        Job parent = job(
+                owner,
+                JobStatus.ACTIVE
+        );
+
+        JobSchedule schedule = new JobSchedule();
+
+        schedule.setJobId(parent.getId());
+        schedule.setScheduleType(type);
+        schedule.setStatus(ScheduleStatus.ACTIVE);
+        schedule.setTimezone("UTC");
+
+        schedule.setStartAt(start);
+        schedule.setNextRunAt(start);
+
+        schedule.setTotalRuns(0L);
+        schedule.setMaxRuns(10L);
+
+        switch (type) {
+
+            case ONE_TIME ->
+                    schedule.setMaxRuns(1L);
+
+            case CRON ->
+                    schedule.setCronExpression(
+                            "0 * * * * *"
+                    );
+
+            case FIXED_RATE, FIXED_DELAY ->
+                    schedule.setIntervalSeconds(60L);
+        }
+
+        return scheduleRepository.saveAndFlush(
+                schedule
+        );
+    }
+
+    private JobSchedule reloadLifecycleSchedule(
+            JobSchedule schedule
+    ) {
+
+        entityManager.flush();
+
+        entityManager.refresh(schedule);
+
+        return schedule;
+    }
+
+    private long lifecycleExecutionCount(
+            JobSchedule schedule
+    ) {
+
+        entityManager.flush();
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM job_executions
+                WHERE schedule_id = ?
+                """,
+
+                Long.class,
+
+                schedule.getId()
+        );
+    }
+
+    private String lifecycleScheduleSnapshot(
+            JobSchedule schedule
+    ) {
+
+        entityManager.flush();
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(s)::text
+                FROM job_schedules s
+                WHERE s.id = ?
+                """,
+
+                String.class,
+
+                schedule.getId()
+        );
+    }
+
+    private String lifecycleExecutionSnapshot(
+            JobExecution execution
+    ) {
+
+        entityManager.flush();
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT to_jsonb(e)::text
+                FROM job_executions e
+                WHERE e.id = ?
+                """,
+
+                String.class,
+
+                execution.getId()
+        );
+    }
+
+    private long lifecycleScheduleAuditCount(
+            AppUser actor,
+            JobSchedule schedule,
+            String action
+    ) {
+
+        entityManager.flush();
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM audit_logs
+
+                WHERE resource_type = 'SCHEDULE'
+                  AND resource_id = ?
+                  AND action = ?
+                  AND actor_type = 'USER'
+                  AND actor_user_id = ?
+                  AND outcome = 'SUCCESS'
+                """,
+
+                Long.class,
+
+                schedule.getId().toString(),
+
+                action,
+
+                actor.getId()
+        );
+    }
+
+    private long lifecycleScheduleEventCount(
+            JobSchedule schedule,
+            String action
+    ) {
+
+        entityManager.flush();
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM outbox_events
+
+                WHERE aggregate_type = 'SCHEDULE'
+                  AND aggregate_id = ?
+                  AND event_type = ?
+                """,
+
+                Long.class,
+
+                schedule.getId().toString(),
+
+                action
+        );
+    }
+
+    private void assertScheduleTransition(
+            AppUser owner,
+            JobSchedule schedule,
+            String action,
+            ScheduleStatus expected
+    ) throws Exception {
+
+        long version = schedule.getVersion();
+
+        long runs = schedule.getTotalRuns();
+
+        Instant lastRun = schedule.getLastRunAt();
+
+        String event = switch (action) {
+
+            case "pause" -> "SCHEDULE_PAUSED";
+
+            case "resume" -> "SCHEDULE_RESUMED";
+
+            default -> throw new IllegalArgumentException(
+                    action
+            );
+        };
+
+        long auditBefore =
+                lifecycleScheduleAuditCount(
+                        owner,
+                        schedule,
+                        event
+                );
+
+        long eventsBefore =
+                lifecycleScheduleEventCount(
+                        schedule,
+                        event
+                );
+
+        transition(
+                owner,
+                schedule,
+                action,
+                version
+        )
+
+                .andExpect(status().isOk())
+
+                .andExpect(
+                        jsonPath("$.status")
+                                .value(expected.name())
+                )
+
+                .andExpect(
+                        jsonPath("$.version")
+                                .value(version + 1)
+                );
+
+        reloadLifecycleSchedule(schedule);
+
+        assertEquals(
+                expected,
+                schedule.getStatus()
+        );
+
+        assertEquals(
+                version + 1,
+                schedule.getVersion().longValue()
+        );
+
+        assertEquals(
+                runs,
+                schedule.getTotalRuns()
+        );
+
+        assertEquals(
+                lastRun,
+                schedule.getLastRunAt()
+        );
+
+        assertEquals(
+                auditBefore + 1,
+
+                lifecycleScheduleAuditCount(
+                        owner,
+                        schedule,
+                        event
+                )
+        );
+
+        assertEquals(
+                eventsBefore + 1,
+
+                lifecycleScheduleEventCount(
+                        schedule,
+                        event
+                )
+        );
+
+        if (expected == ScheduleStatus.PAUSED) {
+
+            assertNull(schedule.getNextRunAt());
+        }
+    }
+
+    private JobExecution generateLifecycleExecution(
+            JobSchedule schedule,
+            Instant occurrence
+    ) {
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.CREATED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        occurrence
+                )
+        );
+
+        reloadLifecycleSchedule(schedule);
+
+        return executionRepository
+                .findByScheduleIdAndScheduledAt(
+                        schedule.getId(),
+                        occurrence
+                )
+                .orElseThrow();
+    }
+
+    private JobExecution startLifecycleExecution(
+            JobSchedule schedule,
+            Instant occurrence
+    ) {
+
+        JobExecution execution =
+                generateLifecycleExecution(
+                        schedule,
+                        occurrence
+                );
+
+        assertTrue(
+                executionLifecycle.enqueue(
+                        schedule.getJobId(),
+                        execution.getId(),
+                        occurrence
+                )
+        );
+
+        assertTrue(
+                executionLifecycle.claim(
+                        schedule.getJobId(),
+                        execution.getId(),
+                        occurrence
+                ).isPresent()
+        );
+
+        entityManager.refresh(execution);
+
+        assertEquals(
+                ExecutionStatus.RUNNING,
+                execution.getStatus()
+        );
+
+        assertEquals(
+                ExecutionEngine.LOCAL,
+                execution.getExecutionEngine()
+        );
+
+        assertEquals(
+                1,
+                execution.getAttemptCount()
+        );
+
+        return execution;
+    }
+
+    private Instant lifecyclePast(long seconds) {
+
+        return Instant.now()
+                .minusSeconds(seconds)
+                .truncatedTo(ChronoUnit.SECONDS);
+    }
+
+    @Test
+    void shouldPreventGenerationWhileScheduleIsPaused()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant due = lifecyclePast(300);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_RATE,
+                due
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        String before =
+                lifecycleScheduleSnapshot(schedule);
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.SKIPPED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        Instant.now()
+                )
+        );
+
+        var poll = duePolling.poll(
+                Instant.now(),
+                25
+        );
+
+        assertEquals(0, poll.discovered());
+        assertEquals(0, poll.failed());
+
+        assertEquals(
+                0L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                before,
+                lifecycleScheduleSnapshot(schedule)
+        );
+    }
+
+    @Test
+    void shouldResumeFixedRateWithoutRecreatingMissedOccurrences()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = lifecyclePast(600);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_RATE,
+                first
+        );
+
+        JobExecution original =
+                generateLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        String executionBefore =
+                lifecycleExecutionSnapshot(original);
+
+        assertEquals(
+                1L,
+                schedule.getTotalRuns()
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        Instant beforeResume = Instant.now()
+                .truncatedTo(ChronoUnit.MICROS);
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        Instant next = schedule.getNextRunAt();
+
+        assertNotNull(next);
+
+        assertFalse(
+                next.isBefore(beforeResume)
+        );
+
+        assertTrue(next.isAfter(first));
+
+        assertEquals(
+                0L,
+
+                java.time.Duration.between(
+                        first,
+                        next
+                ).getSeconds() % 60
+        );
+
+        assertFalse(
+                next.isAfter(
+                        Instant.now().plusSeconds(60)
+                )
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                executionBefore,
+                lifecycleExecutionSnapshot(original)
+        );
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.SKIPPED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        next.minusNanos(1000)
+                )
+        );
+
+        JobExecution second =
+                generateLifecycleExecution(
+                        schedule,
+                        next
+                );
+
+        assertNotEquals(
+                original.getExecutionId(),
+                second.getExecutionId()
+        );
+
+        assertEquals(
+                2L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                2L,
+                schedule.getTotalRuns()
+        );
+
+        assertEquals(
+                next,
+                schedule.getLastRunAt()
+        );
+
+        assertEquals(
+                executionBefore,
+                lifecycleExecutionSnapshot(original)
+        );
+    }
+
+    @Test
+    void shouldResumeFixedDelayWithoutOverlappingRunningExecution()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = lifecyclePast(120);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_DELAY,
+                first
+        );
+
+        JobExecution running =
+                startLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        String executionBefore =
+                lifecycleExecutionSnapshot(running);
+
+        assertNull(schedule.getNextRunAt());
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        assertNull(schedule.getNextRunAt());
+
+        assertEquals(
+                FixedDelayCompletionService.Result.WAITING,
+
+                completionService.reconcile(
+                        schedule.getJobId(),
+                        schedule.getId()
+                )
+        );
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.SKIPPED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        Instant.now()
+                )
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                executionBefore,
+                lifecycleExecutionSnapshot(running)
+        );
+
+        assertEquals(
+                ExecutionStatus.RUNNING,
+                running.getStatus()
+        );
+
+        assertEquals(
+                1,
+                running.getAttemptCount()
+        );
+    }
+
+    @Test
+    void shouldPreservePausedFixedDelayAfterExecutionCompletion()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = lifecyclePast(120);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_DELAY,
+                first
+        );
+
+        JobExecution execution =
+                generateLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        String pausedBefore =
+                lifecycleScheduleSnapshot(schedule);
+
+        /*
+         * Use a supported terminal execution fixture,
+         * as in SchedulerRegressionSupport.
+         *
+         * No change to production clocks or backoff.
+         */
+
+        Instant completedAt = lifecyclePast(5);
+
+        execution.transitionTo(
+                ExecutionStatus.CANCELLED
+        );
+
+        execution.setCompletedAt(completedAt);
+
+        executionRepository.saveAndFlush(execution);
+
+        String completedBefore =
+                lifecycleExecutionSnapshot(execution);
+
+        assertEquals(
+                FixedDelayCompletionService.Result.SKIPPED,
+
+                completionService.reconcile(
+                        schedule.getJobId(),
+                        schedule.getId()
+                )
+        );
+
+        assertEquals(
+                pausedBefore,
+                lifecycleScheduleSnapshot(schedule)
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        assertEquals(
+                completedAt.plusSeconds(60),
+                schedule.getNextRunAt()
+        );
+
+        assertEquals(
+                completedBefore,
+                lifecycleExecutionSnapshot(execution)
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+    }
+
+    @Test
+    void shouldResumeOverdueFixedDelayWithoutHistoricalBackfill()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = lifecyclePast(600);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_DELAY,
+                first
+        );
+
+        JobExecution execution =
+                generateLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        Instant completedAt = first.plusSeconds(10);
+
+        execution.transitionTo(
+                ExecutionStatus.CANCELLED
+        );
+
+        execution.setCompletedAt(completedAt);
+
+        executionRepository.saveAndFlush(execution);
+
+        String historyBefore =
+                lifecycleExecutionSnapshot(execution);
+
+        Instant beforeResume = Instant.now()
+                .truncatedTo(ChronoUnit.MICROS);
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        Instant next = schedule.getNextRunAt();
+
+        assertNotNull(next);
+
+        assertFalse(next.isBefore(beforeResume));
+
+        assertFalse(next.isAfter(Instant.now()));
+
+        assertTrue(
+                next.isAfter(
+                        completedAt.plusSeconds(60)
+                )
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        generateLifecycleExecution(
+                schedule,
+                next
+        );
+
+        assertEquals(
+                2L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                2L,
+                schedule.getTotalRuns()
+        );
+
+        assertNull(schedule.getNextRunAt());
+
+        assertEquals(
+                historyBefore,
+                lifecycleExecutionSnapshot(execution)
+        );
+    }
+
+    @Test
+    void shouldResumeCronWithoutRecreatingHistoricalOccurrence()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = Instant.now()
+                .minusSeconds(600)
+                .truncatedTo(ChronoUnit.MINUTES);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.CRON,
+                first
+        );
+
+        JobExecution original =
+                generateLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        String before =
+                lifecycleExecutionSnapshot(original);
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        Instant beforeResume = Instant.now()
+                .truncatedTo(ChronoUnit.MICROS);
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        assertEquals(
+                "0 * * * * *",
+                schedule.getCronExpression()
+        );
+
+        assertEquals(
+                "UTC",
+                schedule.getTimezone()
+        );
+
+        Instant next = schedule.getNextRunAt();
+
+        assertNotNull(next);
+
+        assertTrue(next.isAfter(first));
+
+        assertFalse(next.isBefore(beforeResume));
+
+        assertFalse(
+                next.isAfter(
+                        Instant.now().plusSeconds(60)
+                )
+        );
+
+        assertEquals(
+                0L,
+                next.getEpochSecond() % 60
+        );
+
+        assertEquals(0, next.getNano());
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        generateLifecycleExecution(
+                schedule,
+                next
+        );
+
+        assertEquals(
+                2L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                before,
+                lifecycleExecutionSnapshot(original)
+        );
+    }
+
+    @Test
+    void shouldRejectExhaustedScheduleResumptionWithoutMutation()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        Instant first = lifecyclePast(120);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.FIXED_RATE,
+                first
+        );
+
+        JobExecution original =
+                generateLifecycleExecution(
+                        schedule,
+                        first
+                );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        /*
+         * Represent a paused schedule whose run
+         * budget has already been exhausted.
+         */
+
+        schedule.setMaxRuns(
+                schedule.getTotalRuns()
+        );
+
+        scheduleRepository.saveAndFlush(schedule);
+
+        String scheduleBefore =
+                lifecycleScheduleSnapshot(schedule);
+
+        String executionBefore =
+                lifecycleExecutionSnapshot(original);
+
+        transition(
+                owner,
+                schedule,
+                "resume",
+                schedule.getVersion()
+        )
+
+                .andExpect(status().isConflict())
+
+                .andExpect(
+                        jsonPath("$.errorCode")
+                                .value("NO_FUTURE_OCCURRENCE")
+                );
+
+        assertEquals(
+                scheduleBefore,
+                lifecycleScheduleSnapshot(schedule)
+        );
+
+        assertEquals(
+                executionBefore,
+                lifecycleExecutionSnapshot(original)
+        );
+
+        assertEquals(
+                0L,
+
+                lifecycleScheduleAuditCount(
+                        owner,
+                        schedule,
+                        "SCHEDULE_RESUMED"
+                )
+        );
+
+        assertEquals(
+                0L,
+
+                lifecycleScheduleEventCount(
+                        schedule,
+                        "SCHEDULE_RESUMED"
+                )
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+    }
+
+    @Test
+    void shouldPreserveFutureOneTimeOccurrenceAcrossPauseResume()
+            throws Exception {
+
+        AppUser owner = user(UserRole.OPERATOR);
+
+        JobSchedule schedule = lifecycleSchedule(
+                owner,
+                ScheduleType.ONE_TIME,
+                future
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "pause",
+                ScheduleStatus.PAUSED
+        );
+
+        assertScheduleTransition(
+                owner,
+                schedule,
+                "resume",
+                ScheduleStatus.ACTIVE
+        );
+
+        assertEquals(
+                future,
+                schedule.getNextRunAt()
+        );
+
+        assertEquals(
+                0L,
+                lifecycleExecutionCount(schedule)
+        );
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.SKIPPED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        future.minusNanos(1000)
+                )
+        );
+
+        generateLifecycleExecution(
+                schedule,
+                future
+        );
+
+        assertEquals(
+                ScheduleStatus.COMPLETED,
+                schedule.getStatus()
+        );
+
+        assertEquals(
+                1L,
+                schedule.getTotalRuns()
+        );
+
+        assertNull(schedule.getNextRunAt());
+
+        assertEquals(
+                ScheduledExecutionGenerator.Result.SKIPPED,
+
+                generator.generate(
+                        schedule.getJobId(),
+                        schedule.getId(),
+                        future.plusSeconds(60)
+                )
+        );
+
+        assertEquals(
+                1L,
+                lifecycleExecutionCount(schedule)
+        );
+    }
+
 
     @Test
     void shouldCreatePausedScheduleForOwnedJob()

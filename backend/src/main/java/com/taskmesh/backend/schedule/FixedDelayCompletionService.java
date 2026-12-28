@@ -6,7 +6,7 @@ import java.time.Instant;
 import com.taskmesh.backend.entity.Job;
 import com.taskmesh.backend.entity.JobSchedule;
 
-import com.taskmesh.backend.repository.AuditLogRepository;
+import com.taskmesh.backend.audit.AuditWriteService;
 import com.taskmesh.backend.repository.JobScheduleRepository;
 
 import com.taskmesh.common.domain.*;
@@ -36,7 +36,7 @@ public class FixedDelayCompletionService {
 
     private final JobScheduleRepository scheduleRepository;
 
-    private final AuditLogRepository auditRepository;
+    private final AuditWriteService auditWriter;
 
     private final FixedDelayHistory history;
 
@@ -45,14 +45,14 @@ public class FixedDelayCompletionService {
     public FixedDelayCompletionService(
             EntityManager entityManager,
             JobScheduleRepository scheduleRepository,
-            AuditLogRepository auditRepository,
+            AuditWriteService auditWriter,
             FixedDelayHistory history,
             LifecycleEventService lifecycleEvents
     ) {
 
         this.entityManager = entityManager;
         this.scheduleRepository = scheduleRepository;
-        this.auditRepository = auditRepository;
+        this.auditWriter = auditWriter;
         this.history = history;
         this.lifecycleEvents = lifecycleEvents;
     }
@@ -188,6 +188,6 @@ public class FixedDelayCompletionService {
                 "scheduleType", "FIXED_DELAY"
         ));
 
-        auditRepository.save(audit);
+        auditWriter.append(audit);
     }
 }
