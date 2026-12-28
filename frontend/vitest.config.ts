@@ -14,6 +14,20 @@ export default defineConfig({
       'src/**/*.test.tsx',
     ],
 
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts', 'src/**/*.tsx'],
+      exclude: [
+        'src/**/*.test.ts',
+        'src/**/*.test.tsx',
+        'src/test/**',
+        'src/**/*.d.ts',
+      ],
+      reporter: ['text-summary', 'json-summary', 'html'],
+      reportsDirectory:
+        process.env.TASKMESH_COVERAGE_DIRECTORY || './coverage',
+    },
+
     clearMocks: true,
     restoreMocks: true,
   },

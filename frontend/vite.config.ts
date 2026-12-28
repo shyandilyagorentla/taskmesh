@@ -2,6 +2,19 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
+const backendPort = process.env.TASKMESH_E2E_BACKEND_PORT || '8093'
+
+if (
+  !/^[0-9]+$/.test(backendPort) ||
+  Number(backendPort) < 1024 ||
+  Number(backendPort) > 65535
+) {
+  throw new Error('Invalid local backend port')
+}
+
+const backendHttp = `http://127.0.0.1:${backendPort}`
+const backendSocket = `ws://127.0.0.1:${backendPort}`
+
 export default defineConfig({
   plugins: [
     react(),
@@ -15,18 +28,18 @@ export default defineConfig({
 
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8093',
+        target: backendHttp,
         changeOrigin: true,
       },
 
       '/ws': {
-        target: 'ws://127.0.0.1:8093',
+        target: backendSocket,
         ws: true,
         changeOrigin: true,
       },
 
       '/actuator': {
-        target: 'http://127.0.0.1:8093',
+        target: backendHttp,
         changeOrigin: true,
       },
     },

@@ -1,0 +1,18 @@
+{
+  "statements": {
+    "covered": 579,
+    "total": 976
+  },
+  "branches": {
+    "covered": 443,
+    "total": 748
+  },
+  "functions": {
+    "covered": 181,
+    "total": 354
+  },
+  "lines": {
+    "covered": 548,
+    "total": 891
+  }
+}
