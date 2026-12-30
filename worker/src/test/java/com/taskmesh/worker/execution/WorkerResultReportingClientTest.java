@@ -720,4 +720,74 @@ class WorkerResultReportingClientTest {
 
         assertEquals(0, redirected.get());
     }
+
+    @Test
+    void shouldHandleControlledTransportFailuresWithStableReportIdentity() {
+
+        var originalReport = report();
+
+        for (var scenario :
+                WorkerTransportTestSupport.Scenario.values()) {
+
+            var support =
+                    new WorkerTransportTestSupport(scenario);
+
+            try (var controlled = support.createClient(
+                    () -> new WorkerResultReportingClient(
+                            baseUri,
+                            WORKER,
+                            instanceId,
+                            SECRET,
+                            Duration.ofSeconds(3),
+                            List.of(Duration.ZERO)
+                    )
+            )) {
+
+                var failure = assertThrows(
+                        ReportingException.class,
+                        () -> controlled.report(originalReport),
+                        scenario.name()
+                );
+
+                var expected =
+                        scenario.interrupted()
+
+                        ? INTERRUPTED
+
+                        : scenario.oversized()
+
+                        ? INVALID_ACKNOWLEDGEMENT
+
+                        : RETRIES_EXHAUSTED;
+
+                assertEquals(
+                        expected,
+                        failure.reason(),
+                        scenario.name()
+                );
+
+                assertEquals(
+                        scenario.oversized() ? 200 : 0,
+                        failure.httpStatus()
+                );
+
+                assertEquals(
+                        scenario.interrupted(),
+                        Thread.currentThread().isInterrupted()
+                );
+
+                support.verifyRequests(
+                        scenario.interrupted()
+                                || scenario.oversized()
+                                ? 1 : 2
+                );
+
+            } finally {
+
+                Thread.interrupted();
+            }
+        }
+
+        assertEquals(0, requests.get());
+    }
 }

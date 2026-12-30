@@ -747,23 +747,69 @@ class WorkerHeartbeatRuntimeTest {
     void shouldPreserveInterruptionDuringShutdown()
             throws Exception {
 
+        var entered = new CountDownLatch(1);
+
+        var release = new CountDownLatch(1);
+
+        doAnswer(invocation -> {
+
+            published.add(
+                    invocation.getArgument(0)
+            );
+
+            entered.countDown();
+
+            boolean interrupted = false;
+
+            try {
+
+                while (true) {
+
+                    try {
+
+                        release.await();
+
+                        break;
+
+                    } catch (InterruptedException exception) {
+
+                        interrupted = true;
+                    }
+                }
+
+                return ACCEPTED;
+
+            } finally {
+
+                if (interrupted) {
+
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+        }).when(client).publish(any());
+
         createRuntime(300);
 
         runtime.start();
 
-        awaitSuccesses(1);
-
-        // Keep the periodic task active so awaiting
-        // termination must observe interruption.
-        Thread.currentThread().interrupt();
-
         try {
 
-            runtime.stop(Duration.ofSeconds(5));
+            assertTrue(
+                    entered.await(
+                            5,
+                            TimeUnit.SECONDS
+                    )
+            );
+
+            Thread.currentThread().interrupt();
+
+            assertFalse(
+                    runtime.stop(Duration.ofSeconds(5))
+            );
 
             assertTrue(
-                    Thread.currentThread()
-                            .isInterrupted()
+                    Thread.currentThread().isInterrupted()
             );
 
             assertEquals(1, published.size());
@@ -771,9 +817,13 @@ class WorkerHeartbeatRuntimeTest {
         } finally {
 
             Thread.interrupted();
+
+            release.countDown();
         }
 
         awaitCondition(runtime::isTerminated);
+
+        assertEquals(1, published.size());
     }
 
     @Test
@@ -815,5 +865,71 @@ class WorkerHeartbeatRuntimeTest {
         );
 
         verifyNoInteractions(client);
+    }
+
+    @Test
+    void shouldSuppressFinalHeartbeatWhenInterruptedAfterTermination()
+            throws Exception {
+
+        var scheduler = mock(
+                java.util.concurrent
+                        .ScheduledExecutorService.class
+        );
+
+        try (var executors = mockStatic(
+                java.util.concurrent.Executors.class
+        )) {
+
+            executors.when(
+                    () -> java.util.concurrent.Executors
+                            .newSingleThreadScheduledExecutor(
+                                    any(
+                                            java.util.concurrent
+                                                    .ThreadFactory.class
+                                    )
+                            )
+            ).thenReturn(scheduler);
+
+            createRuntime(300);
+        }
+
+        runtime.start();
+
+        when(scheduler.awaitTermination(
+                anyLong(),
+                eq(TimeUnit.NANOSECONDS)
+        )).thenAnswer(invocation -> {
+
+            // Model interruption immediately after
+            // successful scheduler termination.
+            Thread.currentThread().interrupt();
+
+            return true;
+        });
+
+        when(scheduler.isTerminated()).thenReturn(true);
+
+        try {
+
+            assertTrue(
+                    runtime.stop(Duration.ofSeconds(5))
+            );
+
+            assertTrue(
+                    Thread.currentThread().isInterrupted()
+            );
+
+            verifyNoInteractions(client);
+
+            verify(scheduler).shutdownNow();
+
+            assertFalse(runtime.isRunning());
+
+        } finally {
+
+            Thread.interrupted();
+        }
+
+        assertTrue(runtime.isTerminated());
     }
 }

@@ -609,4 +609,70 @@ class WorkerExecutionClaimClientTest {
 
         assertTrue(requests.get() <= 1);
     }
+
+    @Test
+    void shouldHandleControlledTransportFailuresWithoutRetry() {
+
+        for (var scenario :
+                WorkerTransportTestSupport.Scenario.values()) {
+
+            var support =
+                    new WorkerTransportTestSupport(scenario);
+
+            try (var controlled = support.createClient(
+                    () -> new WorkerExecutionClaimClient(
+                            backendUri,
+                            WORKER,
+                            instanceId,
+                            SECRET
+                    )
+            )) {
+
+                var failure = assertThrows(
+                        WorkerExecutionClaimClient
+                                .ClaimException.class,
+                        controlled::claimNext,
+                        scenario.name()
+                );
+
+                var expected =
+                        scenario.interrupted()
+
+                        ? WorkerExecutionClaimClient
+                                .FailureReason.INTERRUPTED
+
+                        : scenario.oversized()
+
+                        ? WorkerExecutionClaimClient
+                                .FailureReason.INVALID_GRANT
+
+                        : WorkerExecutionClaimClient
+                                .FailureReason.TRANSPORT_FAILURE;
+
+                assertEquals(
+                        expected,
+                        failure.reason(),
+                        scenario.name()
+                );
+
+                assertEquals(
+                        scenario.oversized() ? 200 : 0,
+                        failure.httpStatus()
+                );
+
+                assertEquals(
+                        scenario.interrupted(),
+                        Thread.currentThread().isInterrupted()
+                );
+
+                support.verifyRequests(1);
+
+            } finally {
+
+                Thread.interrupted();
+            }
+        }
+
+        assertEquals(0, requests.get());
+    }
 }

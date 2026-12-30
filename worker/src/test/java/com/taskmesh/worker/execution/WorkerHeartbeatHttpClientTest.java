@@ -911,4 +911,70 @@ class WorkerHeartbeatHttpClientTest {
                 "Heartbeat timeout exceeded its bounded budget"
         );
     }
+
+    @Test
+    void shouldHandleControlledTransportFailuresWithBoundedRetries() {
+
+        for (var scenario :
+                WorkerTransportTestSupport.Scenario.values()) {
+
+            var support =
+                    new WorkerTransportTestSupport(scenario);
+
+            try (var controlled = support.createClient(
+                    () -> new WorkerHeartbeatHttpClient(
+                            baseUrl,
+                            WORKER,
+                            INSTANCE_ID,
+                            SECRET,
+                            Duration.ofSeconds(2),
+                            Duration.ZERO
+                    )
+            )) {
+
+                var failure = assertThrows(
+                        WorkerHeartbeatHttpClient
+                                .HeartbeatException.class,
+                        () -> controlled.publish(snapshot(42L)),
+                        scenario.name()
+                );
+
+                var expected =
+                        scenario.interrupted()
+
+                        ? INTERRUPTED
+
+                        : scenario.oversized()
+
+                        ? INVALID_ACKNOWLEDGEMENT
+
+                        : RETRIES_EXHAUSTED;
+
+                assertEquals(
+                        expected,
+                        failure.reason(),
+                        scenario.name()
+                );
+
+                assertEquals(0, failure.httpStatus());
+
+                assertEquals(
+                        scenario.interrupted(),
+                        Thread.currentThread().isInterrupted()
+                );
+
+                support.verifyRequests(
+                        scenario.interrupted()
+                                || scenario.oversized()
+                                ? 1 : 2
+                );
+
+            } finally {
+
+                Thread.interrupted();
+            }
+        }
+
+        assertTrue(captured.isEmpty());
+    }
 }

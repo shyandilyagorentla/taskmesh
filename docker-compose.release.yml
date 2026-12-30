@@ -1,0 +1,185 @@
+services:
+  postgres:
+    image: taskmesh-security-reviewed-postgres:local
+    mem_limit: 384m
+    environment:
+      POSTGRES_DB: taskmesh_release
+      POSTGRES_USER: taskmesh_release_user
+      POSTGRES_PASSWORD: ${RELEASE_DB_PASSWORD:?Required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - release
+    security_opt:
+      - no-new-privileges:true
+
+  redis:
+    image: taskmesh-security-candidate-redis:local
+    mem_limit: 96m
+    environment:
+      REDISCLI_AUTH: ${RELEASE_REDIS_PASSWORD:?Required}
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 48mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${RELEASE_REDIS_PASSWORD:?Required}
+    networks:
+      - release
+    security_opt:
+      - no-new-privileges:true
+
+  kafka:
+    image: taskmesh-security-reviewed-kafka:local
+    mem_limit: 768m
+    environment:
+      CLUSTER_ID: ${RELEASE_KAFKA_CLUSTER_ID:?Required}
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - release
+    security_opt:
+      - no-new-privileges:true
+
+  backend:
+    image: ${RELEASE_BACKEND_IMAGE:?Required}
+    mem_limit: 640m
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    environment:
+      JAVA_TOOL_OPTIONS: -Xms96m -Xmx384m
+      TASKMESH_BACKEND_HOST: 0.0.0.0
+      TASKMESH_BACKEND_PORT: "8093"
+      SPRING_APPLICATION_JSON: >-
+        {"server":{"ssl":{"enabled":true,
+        "key-store":"file:/run/taskmesh-backend.p12",
+        "key-store-type":"PKCS12",
+        "key-store-password":"${RELEASE_TLS_PASSWORD:?Required}",
+        "key-alias":"backend",
+        "enabled-protocols":["TLSv1.2","TLSv1.3"]}}}
+      TASKMESH_DB_HOST: postgres
+      TASKMESH_DB_PORT: "5432"
+      TASKMESH_DB_NAME: taskmesh_release
+      TASKMESH_DB_USER: taskmesh_release_user
+      TASKMESH_DB_PASSWORD: ${RELEASE_DB_PASSWORD:?Required}
+      TASKMESH_REDIS_HOST: redis
+      TASKMESH_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_PASSWORD: ${RELEASE_REDIS_PASSWORD:?Required}
+      TASKMESH_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      TASKMESH_JWT_SECRET: ${RELEASE_JWT_SECRET:?Required}
+      TASKMESH_WORKER_REGISTRATION_CREDENTIALS: release-worker:${RELEASE_WORKER_SECRET:?Required}
+      TASKMESH_WORKER_PRESENCE_NAMESPACE: release
+      TASKMESH_WORKER_PRESENCE_ENABLED: "true"
+      TASKMESH_WORKER_RECONCILIATION_ENABLED: "true"
+      TASKMESH_EXECUTION_ENABLED: "false"
+      TASKMESH_EXECUTION_DISTRIBUTED_ENABLED: "true"
+      TASKMESH_DISTRIBUTED_RUNTIME_ENABLED: "true"
+      TASKMESH_DISTRIBUTED_SCHEDULING_ENABLED: "true"
+      TASKMESH_SCHEDULER_ENABLED: "true"
+      TASKMESH_WORKFLOW_SCHEDULER_ENABLED: "true"
+      TASKMESH_OUTBOX_PUBLISHER_ENABLED: "true"
+      TASKMESH_LIFECYCLE_CONSUMER_ENABLED: "true"
+      TASKMESH_OUTBOX_POLL_INTERVAL_MS: "200"
+    volumes:
+      - "${RELEASE_TLS_DIR:?Required}/backend.p12:/run/taskmesh-backend.p12:ro"
+    depends_on:
+      - postgres
+      - redis
+      - kafka
+    networks:
+      - release
+
+  worker:
+    image: ${RELEASE_WORKER_IMAGE:?Required}
+    mem_limit: 384m
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    environment:
+      JAVA_TOOL_OPTIONS: >-
+        -Xms64m -Xmx192m
+        -Djavax.net.ssl.trustStore=/run/taskmesh-trust.p12
+        -Djavax.net.ssl.trustStoreType=PKCS12
+        -Djavax.net.ssl.trustStorePassword=changeit
+      TASKMESH_WORKER_HOST: 0.0.0.0
+      TASKMESH_WORKER_PORT: "8094"
+      TASKMESH_WORKER_ID: release-worker
+      TASKMESH_WORKER_NAME: Release Verification Worker
+      TASKMESH_WORKER_HOSTNAME: release-worker
+      TASKMESH_WORKER_MAX_CONCURRENT_JOBS: "1"
+      TASKMESH_WORKER_REGISTRATION_ENABLED: "true"
+      TASKMESH_WORKER_BACKEND_URL: https://backend:8093
+      TASKMESH_WORKER_SECRET: ${RELEASE_WORKER_SECRET:?Required}
+      TASKMESH_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      TASKMESH_WORKER_ASSIGNMENTS_ENABLED: "true"
+      TASKMESH_WORKER_RESULTS_ENABLED: "true"
+      TASKMESH_WORKER_PRESENCE_ENABLED: "true"
+      TASKMESH_WORKER_CLAIMS_ENABLED: "true"
+    volumes:
+      - "${RELEASE_TLS_DIR:?Required}/trust.p12:/run/taskmesh-trust.p12:ro"
+    depends_on:
+      - backend
+      - kafka
+    networks:
+      - release
+
+  frontend:
+    image: ${RELEASE_FRONTEND_IMAGE:?Required}
+    mem_limit: 64m
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m,mode=1777
+    ports:
+      - "127.0.0.1:${RELEASE_HTTP_PORT:?Required}:8080"
+    volumes:
+      - "${RELEASE_TLS_DIR:?Required}/ca.pem:/run/taskmesh-ca.pem:ro"
+    depends_on:
+      - backend
+    networks:
+      - release
+
+networks:
+  release:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  kafka_data:
