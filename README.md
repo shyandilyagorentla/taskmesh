@@ -258,7 +258,7 @@ Phase 11 introduces:
 | Duplicate replay executions | 0 |
 | Unconsumed lifecycle events | 0 |
 
-See [Phase 11 documentation](docs/phase-11.md)
+See [Phase 11 documentation](docs/retry-policies-and-dead-letter-management.md)
 for implementation details and verification scope.
 
 
@@ -291,7 +291,7 @@ Verification:
 | Detected capacity violations | 0 |
 | Database migrations | 22 |
 
-See [Phase 12 documentation](docs/phase-12.md)
+See [Phase 12 documentation](docs/priority-and-resource-scheduling.md)
 for implementation details, configuration,
 verification results and limitations.
 
@@ -341,4 +341,4 @@ on top of its distributed execution runtime.
 Detailed architecture, workflow state machines,
 REST APIs, configuration and verification boundaries
 are available in the
-[Phase 13 documentation](docs/phase-13.md).
+[Phase 13 documentation](docs/durable-workflow-and-dependency-orchestration.md).
