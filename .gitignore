@@ -64,3 +64,9 @@ __pycache__/
 /frontend/coverage/
 /frontend/playwright-report/
 /frontend/test-results/
+
+# Local runtime credentials
+/.env
+/.env.benchmark
+/.env.local
+/.env.*.local

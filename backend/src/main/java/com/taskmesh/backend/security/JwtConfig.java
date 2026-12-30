@@ -94,6 +94,11 @@ public class JwtConfig {
                             && jwt.getExpiresAt().isAfter(now)
                             && jwt.getExpiresAt()
                                     .isAfter(jwt.getIssuedAt())
+                            && !jwt.getExpiresAt().isAfter(
+                                    jwt.getIssuedAt().plus(
+                                            ACCESS_TOKEN_TTL
+                                    )
+                            )
                             && jwt.getNotBefore() != null
                             && !jwt.getNotBefore().isAfter(now)
                             && jwt.getId() != null
