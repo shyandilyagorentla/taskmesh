@@ -36,7 +36,7 @@ services:
       - no-new-privileges:true
 
   kafka:
-    image: taskmesh-security-reviewed-kafka:local
+    image: taskmesh-security-kafka-patched:local
     mem_limit: 768m
     environment:
       CLUSTER_ID: ${RELEASE_KAFKA_CLUSTER_ID:?Required}

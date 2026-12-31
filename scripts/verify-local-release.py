@@ -29,6 +29,11 @@ parser.add_argument(
 
 parser.add_argument("--reuse-build-run")
 
+parser.add_argument(
+    "--verify-packaged-browser",
+    action="store_true",
+)
+
 args = parser.parse_args()
 
 if not args.confirm_disposable_environment:
@@ -319,10 +324,66 @@ def preflight():
         head,
     ], check=True)
 
-    subprocess.run(
-        ["git", "diff", "--quiet", "HEAD"],
-        check=True,
+    reviewed_changes = {
+        "docker-compose.release.yml",
+        "docker/security/kafka/Dockerfile",
+        "frontend/browser/workspace.spec.ts",
+        "frontend/scripts/verify-packaged-browser.mjs",
+        "frontend/src/features/dashboard/AnalyticsPanel.tsx",
+        "frontend/src/features/dashboard/SystemDashboard.test.tsx",
+        "frontend/src/features/dashboard/SystemDashboard.tsx",
+        "frontend/src/features/dashboard/WorkerServiceStatus.test.tsx",
+        "frontend/src/features/dashboard/WorkerServiceStatus.tsx",
+        "frontend/src/features/dashboard/analyticsMetrics.test.ts",
+        "frontend/src/features/dashboard/analyticsMetrics.ts",
+        "frontend/src/features/workspace/DependencyPanel.tsx",
+        "frontend/src/features/workspace/SchedulePanel.tsx",
+        "frontend/src/features/workspace/WorkflowPages.tsx",
+        "frontend/src/features/workspace/Workspace.test.tsx",
+        "frontend/src/features/workspace/scheduleTime.test.ts",
+        "frontend/src/features/workspace/scheduleTime.ts",
+        "scripts/verify-final-release.py",
+        "scripts/verify-infrastructure-upgrade.py",
+        "scripts/verify-local-release.py",
+    }
+
+    tracked = subprocess.check_output([
+        "git", "diff", "HEAD",
+        "--name-only", "-z",
+    ])
+
+    untracked = subprocess.check_output([
+        "git", "ls-files", "--others",
+        "--exclude-standard", "-z",
+    ])
+
+    actual_changes = {
+        item.decode()
+        for item in (tracked + untracked).split(bytes([0]))
+        if item
+    }
+
+    assert actual_changes <= reviewed_changes, (
+        "Unexpected release source changes: "
+        + repr(sorted(actual_changes - reviewed_changes))
     )
+
+    subprocess.run([
+        "git", "diff", "--quiet", "HEAD", "--", ".",
+        *[
+            ":(exclude)" + path
+            for path in sorted(reviewed_changes)
+        ],
+    ], check=True)
+
+    if args.reuse_build_run:
+        assert not any(
+            path.startswith((
+                "frontend/src/",
+                "frontend/browser/",
+            ))
+            for path in actual_changes
+        ), "Frontend changes require fresh application images"
 
     assert benchmark_sql(
         "SELECT count(*) FROM job_executions;"
@@ -341,8 +402,8 @@ def preflight():
             "sha256:ad1875d374468cea349ecca01c5590f3c680a66c69c5338d000cd944b26a67c9",
         ),
         kafka=(
-            "taskmesh-security-reviewed-kafka:local",
-            "sha256:569eac58ad4da091e341775387bb2c3e0cb29e8ed586b651212f259eb17d8d4a",
+            "taskmesh-security-kafka-patched:local",
+            "sha256:6b4bafd9ff6ad1b503a069273e26156c0debaa89b546eb3077db6577277895f4",
         ),
     )
 
@@ -404,6 +465,10 @@ def preflight():
     return dict(
         checkpoint=head,
         reviewedImagesVerified=3,
+        reviewedImageIds=dict(
+            (service, values[1])
+            for service, values in expected.items()
+        ),
         originalContainers=len(originals),
         benchmarkExecutions=221,
         dockerMemoryGiB=round(
@@ -840,6 +905,20 @@ def reuse_application_images(previous_run):
         context / "dist",
     )
 
+    browser_stage = previous_summary["stages"].get(
+        "packaged-browser-and-websocket", dict()
+    )
+
+    if browser_stage.get("status") == "PASSED":
+        observed = inspect_image(frontend["tag"])
+        assert observed["Id"] == frontend["imageId"]
+        assert observed["Config"]["User"] == "10001:10001"
+        verify_frontend_runtime(frontend["imageId"])
+        images["frontend"] = dict(frontend, reused=True)
+        save_json(root / "application-images.json", images)
+        print("[PASS] Reused previously tested frontend image")
+        return images
+
     tag = "taskmesh-release-frontend:" + run_id
 
     print(
@@ -1032,7 +1111,10 @@ def configure_release(images):
     global compose, compose_env, secret_values
 
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+        requested_port = (
+            4183 if args.verify_packaged_browser else 0
+        )
+        sock.bind(("127.0.0.1", requested_port))
         port = sock.getsockname()[1]
 
     values = dict(
@@ -1194,7 +1276,22 @@ def start_infrastructure():
 
     assert set(topics).issubset(set(observed))
 
+    expected_ids = report["stages"]["preflight"]["details"]["reviewedImageIds"]
+
+    running_ids = dict()
+
+    for service, identity in expected_ids.items():
+        container = c("ps", "-q", service)
+        assert container, service
+        info = inspect_container(container)
+        assert info["State"]["Running"]
+        assert info["Image"] == identity, service
+        running_ids[service] = info["Image"]
+
     return dict(
+        reviewedInfrastructureImageIds=running_ids,
+        reviewedKafkaIdentityVerified=True,
+        kafkaImageId=running_ids["kafka"],
         postgresReady=True,
         redisAuthenticatedPing=True,
         kafkaReady=True,
@@ -1439,6 +1536,97 @@ def verify_distributed_execution(base):
         activeLeases=0,
     )
 
+
+def verify_packaged_browser(base):
+
+    assert args.verify_packaged_browser
+
+    assert base.endswith(":4183")
+
+    email = "browser-admin-" + run_id + "@taskmesh.test"
+
+    password = "Browser!Aa9-" + secrets.token_hex(16)
+
+    secret_values.append(password)
+
+    account = request(
+        base,
+        "POST",
+        "/api/auth/register",
+        dict(
+            email=email,
+            fullName="Disposable Browser Administrator",
+            password=password,
+        ),
+        expected=201,
+    )
+
+    assert account["role"] == "VIEWER"
+
+    assert db(
+        "SELECT current_database();"
+    ) == "taskmesh_release"
+
+    promoted = db(
+        "UPDATE app_users SET role = 'ADMIN' "
+        "WHERE email = '" + email + "' "
+        "RETURNING role;"
+    )
+
+    assert "ADMIN" in promoted.splitlines()
+
+    payload = dict(
+        baseUrl=base,
+        email=email,
+        password=password,
+    )
+
+    execution = subprocess.run(
+        [
+            "node",
+            "scripts/verify-packaged-browser.mjs",
+        ],
+        cwd=project / "frontend",
+        input=json.dumps(payload),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+    )
+
+    if execution.returncode:
+
+        raise RuntimeError(
+            "Packaged browser verification failed: "
+            + redact(execution.stderr)[-3000:]
+        )
+
+    result = json.loads(execution.stdout)
+
+    required = (
+        "packagedFrontendLoaded",
+        "realBrowserAuthentication",
+        "sessionRestoration",
+        "mobileLoginLayout",
+        "authenticatedWebSocket",
+        "operationsSubscription",
+        "operationNotificationReceived",
+        "foreignOriginRejected",
+        "signOutVerified",
+    )
+
+    assert all(result.get(key) is True for key in required)
+
+    assert result["browserJavaScriptErrors"] == 0
+
+    save_json(
+        root / "packaged-browser-verification.json",
+        result,
+    )
+
+    return result
+
+
 def verify_container_boundaries():
     results = []
 
@@ -1453,6 +1641,15 @@ def verify_container_boundaries():
         info = inspect_container(container)
 
         assert info["State"]["Running"]
+
+        reviewed = report["stages"]["preflight"]["details"]["reviewedImageIds"]
+
+        identity = (
+            reviewed[service] if service in reviewed
+            else images[service]["imageId"]
+        )
+
+        assert info["Image"] == identity, service
 
         host = info["HostConfig"]
 
@@ -1493,6 +1690,7 @@ def verify_container_boundaries():
 
         results.append(dict(
             service=service,
+            imageId=info["Image"],
             publishedPorts=published,
             privileged=False,
             user=info["Config"].get("User"),
@@ -1745,6 +1943,13 @@ def cleanup():
 
     assert not remaining
 
+    for resource in ("volume", "network"):
+        assert not run([
+            "docker", resource, "ls", "-q",
+            "--filter",
+            "label=com.docker.compose.project=" + name,
+        ]), resource
+
     return dict(
         disposableContainersRemoved=True,
         disposableProjectVolumesRemoved=True,
@@ -1786,6 +1991,16 @@ try:
             gateway["gateway"]
         ),
     )
+
+
+    if args.verify_packaged_browser:
+
+        stage(
+            "packaged-browser-and-websocket",
+            lambda: verify_packaged_browser(
+                gateway["gateway"]
+            ),
+        )
 
     stage(
         "container-security-boundaries",

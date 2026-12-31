@@ -22,6 +22,14 @@ parser.add_argument(
 
 parser.add_argument("--resume-kafka-run")
 
+parser.add_argument(
+    "--candidate-manifest",
+    type=Path,
+    default=Path(
+        ".git/phase25/final-security-integration/candidate-verification.json"
+    ),
+)
+
 args = parser.parse_args()
 
 if not args.confirm_disposable_environment:
@@ -183,7 +191,7 @@ print("[PASS] Original benchmark fingerprint captured")
 candidate_file = (
     project / ".git/phase23/security-audit"
     / "final-image-candidates"
-    / "candidate-verification.json"
+    / str(args.candidate_manifest.resolve())
 )
 
 candidates = dict(

@@ -269,13 +269,25 @@ for (const mode of [
 
     await page.getByLabel('Schedule type').selectOption(mode)
 
+    // Use a minute-aligned timestamp to avoid browser
+    // normalization of fractional datetime-local values.
     const start = new Date(
-      Date.now() + 24 * 3600000,
+      Math.ceil(
+        (Date.now() + 24 * 3600000) / 60000,
+      ) * 60000,
     ).toISOString()
 
-    await page.getByLabel('Start time (UTC)', {
-      exact: true,
-    }).fill(start)
+    const startIst = new Date(
+      Date.parse(start) + 330 * 60 * 1000,
+    ).toISOString().slice(0, 16)
+
+    const startInput = page.getByLabel(
+      'Start time (IST)',
+      { exact: true },
+    )
+
+    await startInput.fill(startIst)
+    await expect(startInput).toHaveValue(startIst)
 
     if (mode === 'CRON') {
       await page.getByLabel('Cron expression').fill('0 0 * * * *')
@@ -285,13 +297,24 @@ for (const mode of [
       await page.getByLabel('Interval (seconds)').fill('300')
     }
 
-    const schedule = await mutation<ScheduleRecord>(
+    const schedule = await mutation<
+      ScheduleRecord & {
+        startAt: string
+        timezone: string
+      }
+    >(
       page, `/jobs/${job.id}/schedules`, 'POST',
       () => page.getByRole('button', { name: 'Create schedule' }).click(),
     )
 
     expect(schedule.scheduleType).toBe(mode)
     expect(schedule.status).toBe('PAUSED')
+
+    expect(Date.parse(schedule.startAt))
+      .toBe(Date.parse(start))
+
+    expect(schedule.timezone)
+      .toBe('Asia/Kolkata')
 
     for (const [action, status] of [
       ['Resume', 'ACTIVE'],

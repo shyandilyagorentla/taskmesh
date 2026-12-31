@@ -97,7 +97,10 @@ export default function WorkflowsPage() {
           }}>
             <label className="tm-field">
               Target job ID
-              <input value={target} type="number" min={1}
+              <input value={target}
+                type="text"
+                inputMode="numeric"
+                placeholder="Enter target job ID"
                 required disabled={command.busy}
                 onChange={event => setTarget(event.target.value)}
               />

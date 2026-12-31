@@ -271,8 +271,8 @@ describe('Scheduling and orchestration workspaces', () => {
 
     mount(<ScheduleForm busy={false} onSave={save} />)
 
-    fireEvent.change(screen.getByLabelText('Start time (UTC)'), {
-      target: { value: '2030-01-01T09:00:00Z' },
+    fireEvent.change(screen.getByLabelText('Start time (IST)'), {
+      target: { value: '2030-01-01T14:30' },
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Create schedule' }))
@@ -283,8 +283,8 @@ describe('Scheduling and orchestration workspaces', () => {
       scheduleType: 'ONE_TIME',
       cronExpression: null,
       intervalSeconds: null,
-      timezone: 'UTC',
-      startAt: '2030-01-01T09:00:00Z',
+      timezone: 'Asia/Kolkata',
+      startAt: '2030-01-01T09:00:00.000Z',
       endAt: null,
       maxRuns: 1,
     })

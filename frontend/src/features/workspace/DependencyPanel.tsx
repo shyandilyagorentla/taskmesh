@@ -95,7 +95,10 @@ export default function DependencyPanel({ job }: { job: Job }) {
             <label className="tm-field">
               Prerequisite job ID
               <input name="dependsOnJobId"
-                type="number" min={1} required
+                type="text"
+                inputMode="numeric"
+                placeholder="Enter job ID"
+                required
               />
             </label>
 

@@ -1,9 +1,9 @@
 import AnalyticsPanel from './AnalyticsPanel'
+import WorkerServiceStatus from './WorkerServiceStatus'
 import { useCallback, useEffect, useState } from 'react'
 
 import {
   Activity,
-  ArrowUpRight,
   CheckCircle2,
   CircleAlert,
   Cpu,
@@ -148,7 +148,7 @@ export default function SystemDashboard({
     {
       name: 'Distributed Workers',
       description: 'Independent execution runtime',
-      status: 'Integration pending',
+      status: 'Unknown',
       icon: Cpu,
       active: false,
     },
@@ -345,6 +345,12 @@ export default function SystemDashboard({
                     </div>
                   </div>
 
+                  {service.name === 'Distributed Workers' ? (
+                    <WorkerServiceStatus
+                      refreshKey={state.lastUpdated}
+                      systemLoading={state.loading}
+                    />
+                  ) : (
                   <span
                     className={`flex items-center gap-2 text-xs
                       font-medium ${
@@ -365,6 +371,7 @@ export default function SystemDashboard({
 
                     {service.status}
                   </span>
+                  )}
                 </div>
               )
             })}
@@ -402,8 +409,7 @@ export default function SystemDashboard({
 
           <span className="flex items-center gap-2
             text-xs text-teal-400">
-            Foundation release
-            <ArrowUpRight size={14} />
+            Runtime telemetry
           </span>
         </section>
 

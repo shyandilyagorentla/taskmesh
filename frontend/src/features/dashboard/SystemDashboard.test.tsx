@@ -117,11 +117,11 @@ describe('SystemDashboard', () => {
     ).toBeInTheDocument()
   })
 
-  it('identifies pending worker integration', async () => {
+  it('protects administrator worker telemetry', async () => {
     render(<SystemDashboard />)
 
     expect(
-      screen.getByText('Integration pending'),
+      screen.getByText('Administrator access required'),
     ).toBeInTheDocument()
 
     await screen.findByText('21.0.8+9-LTS')

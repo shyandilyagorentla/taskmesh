@@ -2,6 +2,12 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 
 import {
+  toIstInput,
+  fromIstInput,
+  formatIst,
+} from './scheduleTime'
+
+import {
   SCHEDULE_TYPES,
   SCHEDULE_STATUSES,
 } from './contracts'
@@ -19,7 +25,6 @@ import {
   integer,
   InputError,
   query,
-  utcInstant,
   versionBody,
   write,
 } from './workspaceApi'
@@ -32,7 +37,6 @@ import {
 
 import {
   Action,
-  DateValue,
   Empty,
   Feedback,
   Options,
@@ -55,7 +59,9 @@ export function ScheduleForm({
   )
 
   const [defaultStart] = useState(
-    () => new Date(Date.now() + 3600000).toISOString(),
+    () => toIstInput(
+      new Date(Date.now() + 3600000).toISOString(),
+    ),
   )
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -65,9 +71,18 @@ export function ScheduleForm({
     const field = (key: string) => String(form.get(key) ?? '').trim()
 
     onSave(() => {
-      const startAt = utcInstant(field('startAt'), 'Start time')
+      const startAt = fromIstInput(
+        field('startAt'),
+        'Start time',
+        initial?.startAt,
+      )
+
       const endAt = field('endAt')
-        ? utcInstant(field('endAt'), 'End time')
+        ? fromIstInput(
+            field('endAt'),
+            'End time',
+            initial?.endAt,
+          )
         : null
 
       if (endAt && Date.parse(endAt) <= Date.parse(startAt)) {
@@ -124,23 +139,39 @@ export function ScheduleForm({
           Timezone
           <input
             name="timezone"
-            defaultValue={initial?.timezone ?? 'UTC'}
+            defaultValue={initial?.timezone ?? 'Asia/Kolkata'}
             maxLength={100}
             required
           />
         </label>
 
         <label className="tm-field">
-          Start time (UTC)
-          <input name="startAt"
-            defaultValue={initial?.startAt ?? defaultStart}
+          Start time (IST)
+          <input
+            name="startAt"
+            type="datetime-local"
+            step="0.001"
+            defaultValue={
+              initial?.startAt
+                ? toIstInput(initial.startAt)
+                : defaultStart
+            }
             required
           />
         </label>
 
         <label className="tm-field">
-          End time (UTC, optional)
-          <input name="endAt" defaultValue={initial?.endAt ?? ''} />
+          End time (IST, optional)
+          <input
+            name="endAt"
+            type="datetime-local"
+            step="0.001"
+            defaultValue={
+              initial?.endAt
+                ? toIstInput(initial.endAt)
+                : ''
+            }
+          />
         </label>
 
         {mode === 'CRON' && (
@@ -178,7 +209,9 @@ export function ScheduleForm({
         )}
 
         <p className="tm-muted tm-field-wide">
-          Use UTC timestamps such as 2030-01-01T09:00:00Z.
+          Enter dates and times in Indian Standard Time
+          (IST, UTC+05:30).
+          Times are automatically converted to UTC when saved.
           Cron evaluation uses the configured timezone.
           New schedules are initially paused.
         </p>
@@ -282,11 +315,11 @@ export default function SchedulePanel({ job }: { job: Job }) {
 
                 <dl className="tm-account-grid">
                   <div><dt>Timezone</dt><dd>{schedule.timezone}</dd></div>
-                  <div><dt>Next run</dt><dd>
-                    <DateValue value={schedule.nextRunAt} />
+                  <div><dt>Next run (IST)</dt><dd>
+                    {formatIst(schedule.nextRunAt)}
                   </dd></div>
-                  <div><dt>Start</dt><dd>
-                    <DateValue value={schedule.startAt} />
+                  <div><dt>Start (IST)</dt><dd>
+                    {formatIst(schedule.startAt)}
                   </dd></div>
                   <div><dt>Runs</dt><dd>
                     {schedule.totalRuns}/{schedule.maxRuns ?? 'Unlimited'}
