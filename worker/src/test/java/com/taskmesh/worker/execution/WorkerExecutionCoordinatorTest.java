@@ -968,7 +968,7 @@ class WorkerExecutionCoordinatorTest {
     }
 
     @Test
-    void shouldCollectDiagnosticsAfterResultReservationCompletes() {
+    void shouldCollectDiagnosticsAfterResultReservationCompletes() throws InterruptedException {
 
         var pending = new WorkerPendingResults(2);
 
@@ -1003,6 +1003,13 @@ class WorkerExecutionCoordinatorTest {
 
             assertEquals(
                     List.of(result),
+                    pending.pendingReports()
+            );
+
+            awaitReady(pending);
+
+            assertEquals(
+                    List.of(result),
                     pending.readyReports()
             );
 
@@ -1023,7 +1030,7 @@ class WorkerExecutionCoordinatorTest {
     }
 
     @Test
-    void shouldPreserveReadyResultWhenDiagnosticBufferIsFull() {
+    void shouldPreserveReadyResultWhenDiagnosticBufferIsFull() throws InterruptedException {
 
         var pending = new WorkerPendingResults(2);
 
@@ -1078,6 +1085,13 @@ class WorkerExecutionCoordinatorTest {
 
             assertEquals(
                     List.of(result),
+                    pending.pendingReports()
+            );
+
+            awaitReady(pending);
+
+            assertEquals(
+                    List.of(result),
                     pending.readyReports()
             );
 
@@ -1094,7 +1108,7 @@ class WorkerExecutionCoordinatorTest {
     }
 
     @Test
-    void shouldPreserveReadyResultWhenDiagnosticCollectionThrows() {
+    void shouldPreserveReadyResultWhenDiagnosticCollectionThrows() throws InterruptedException {
 
         var pending = new WorkerPendingResults(2);
 
@@ -1142,6 +1156,13 @@ class WorkerExecutionCoordinatorTest {
                     ExecutionStatus.SUCCEEDED,
                     result.status()
             );
+
+            assertEquals(
+                    List.of(result),
+                    pending.pendingReports()
+            );
+
+            awaitReady(pending);
 
             assertEquals(
                     List.of(result),
@@ -1219,6 +1240,10 @@ class WorkerExecutionCoordinatorTest {
                     assertTrue(
                             coordinator.hasPendingDiagnosticCollectors()
                     );
+
+                    assertEquals(1, pending.pendingReports().size());
+
+                    awaitReady(pending);
 
                     assertEquals(
                             1,
