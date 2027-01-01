@@ -1,0 +1,264 @@
+name: TaskMesh CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - README.md
+      - docs/branding/**
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskmesh-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  java:
+    name: Java reactor tests and coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TASKMESH_DB_NAME: taskmesh
+      TASKMESH_DB_USER: taskmesh_user
+      TASKMESH_DB_PORT: "5442"
+      TASKMESH_REDIS_PORT: "6383"
+      TASKMESH_KAFKA_PORT: "19095"
+      TASKMESH_KAFKA_BOOTSTRAP_SERVERS: localhost:19095
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Generate disposable credentials
+        run: |
+          set -eu
+          password=$(openssl rand -hex 32)
+          jwt=$(openssl rand -base64 32)
+          echo "::add-mask::$password"
+          echo "::add-mask::$jwt"
+          printf 'TASKMESH_DB_PASSWORD=%s\nTASKMESH_JWT_SECRET=%s\n' "$password" "$jwt" >> "$GITHUB_ENV"
+      - name: Start and verify infrastructure
+        run: |
+          docker compose up -d --wait --wait-timeout 300
+          docker compose exec -T postgres createdb -U taskmesh_user taskmesh_test
+          docker compose exec -T postgres pg_isready -U taskmesh_user -d taskmesh_test
+          docker compose exec -T redis redis-cli ping
+          docker compose exec -T kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:19092
+      - name: Run common, backend and worker tests and package JARs
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp -Pcoverage clean verify
+          test -s backend/target/taskmesh-backend-0.0.1-SNAPSHOT.jar
+          test -s worker/target/taskmesh-worker-0.0.1-SNAPSHOT.jar
+      - name: Enforce recorded Java coverage baseline
+        run: python3 scripts/check-java-coverage.py
+      - name: Summarize actual test outcomes
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          rows = []
+          failed = False
+          for module in ("common", "backend", "worker"):
+              reports = list(Path(module, "target/surefire-reports").glob("TEST-*.xml"))
+              counts = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+              for report in reports:
+                  root = ET.parse(report).getroot()
+                  for key in counts:
+                      counts[key] += int(root.get(key, 0))
+              passed = counts["tests"] - counts["failures"] - counts["errors"] - counts["skipped"]
+              rows.append(f'| {module} | {counts["tests"]} | {passed} | {counts["failures"]} | {counts["errors"]} | {counts["skipped"]} |')
+              failed |= passed <= 0 or bool(counts["failures"] or counts["errors"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Java test results\n\n| Module | Tests | Passed | Failures | Errors | Skipped |\n|---|---:|---:|---:|---:|---:|\n" + "\n".join(rows) + "\n")
+          if failed:
+              raise SystemExit(1)
+          PY
+      - name: Clean up disposable services
+        if: always()
+        run: |
+          if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${TASKMESH_DB_PASSWORD:-}" ]; then
+            docker compose down -v --remove-orphans
+          fi
+
+  frontend:
+    name: Frontend tests, coverage, lint and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test:coverage
+      - name: Enforce recorded frontend coverage baseline
+        working-directory: .
+        run: python3 scripts/check-frontend-coverage.py --report frontend/coverage/coverage-summary.json
+      - run: npm run lint
+      - run: npm run test:browser:typecheck
+      - run: npm run build
+      - run: test -s dist/index.html
+
+  browser:
+    name: Isolated browser end-to-end regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Package backend for browser harness
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp -pl backend -am -DskipTests package
+      - name: Install frontend and Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Initialize reference infrastructure for the isolated harness
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          echo "TASKMESH_DB_PASSWORD=$password" >> "$GITHUB_ENV"
+          TASKMESH_DB_PASSWORD="$password" docker compose up -d --wait --wait-timeout 180 postgres redis
+      - name: Run existing browser regression harness
+        run: python3 scripts/run-browser-tests.py --evidence "$RUNNER_TEMP/taskmesh-browser"
+      - name: Clean up reference infrastructure
+        if: always()
+        run: |
+          if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${TASKMESH_DB_PASSWORD:-}" ]; then
+            docker compose down -v --remove-orphans
+          fi
+
+  containers:
+    name: Docker build and image security (${{ matrix.service }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [backend, worker, frontend]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        if: matrix.service != 'frontend'
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: matrix.service == 'frontend'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Package selected Java application
+        if: matrix.service != 'frontend'
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp -pl "$SERVICE" -am -DskipTests package
+      - name: Build frontend assets
+        if: matrix.service == 'frontend'
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Build existing Dockerfile using a freshly resolved base digest
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -eu
+          context=$(mktemp -d)
+          trap 'rm -rf "$context"' EXIT
+          if [ "$SERVICE" = frontend ]; then
+            cp docker/frontend/Dockerfile docker/frontend/nginx.conf "$context/"
+            cp -r frontend/dist "$context/dist"
+            base=nginx:alpine
+          else
+            cp docker/application/Dockerfile "$context/Dockerfile"
+            cp "$SERVICE/target/taskmesh-$SERVICE-0.0.1-SNAPSHOT.jar" "$context/app.jar"
+            base=eclipse-temurin:21-jre-noble
+          fi
+          docker pull "$base"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
+          test -n "$digest"
+          docker build --build-arg "BASE_IMAGE=$digest" -t "taskmesh-$SERVICE:ci" "$context"
+          test "$(docker image inspect --format '{{.Config.User}}' "taskmesh-$SERVICE:ci")" = "10001:10001"
+          if [ "$SERVICE" = frontend ]; then
+            docker run --rm --entrypoint sh "taskmesh-$SERVICE:ci" -c 'test -s /srv/taskmesh/index.html && test -r /etc/nginx/taskmesh.conf'
+          else
+            docker run --rm --entrypoint sh "taskmesh-$SERVICE:ci" -c 'test -s /app/app.jar && test -r /app/app.jar'
+          fi
+      - name: Scan built image for high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: taskmesh-${{ matrix.service }}:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          format: table
+          timeout: 25m
+
+  security:
+    name: Dependency and repository security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+      - name: Audit frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=high
+      - name: Scan repository vulnerabilities and secrets
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          skip-dirs: .git
+          format: table
+          timeout: 25m
