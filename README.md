@@ -2,6 +2,8 @@
 
 ### Distributed Job Scheduling and Fault-Tolerant Execution Platform
 
+![TaskMesh project cover](docs/branding/project-cover.svg)
+
 TaskMesh is a Java-based distributed execution platform for scheduling,
 dispatching, executing and monitoring asynchronous workloads across
 independent worker instances.
