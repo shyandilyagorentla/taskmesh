@@ -4,6 +4,8 @@
 
 ![TaskMesh project cover](docs/branding/project-cover.svg)
 
+[![TaskMesh CI](https://github.com/shyandilyagorentla/taskmesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shyandilyagorentla/taskmesh/actions/workflows/ci.yml)
+
 ![Java 21](https://img.shields.io/badge/Java-21-ED8B00?style=flat-square)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-6DB33F?style=flat-square)
 ![React](https://img.shields.io/badge/React-61DAFB?style=flat-square)
@@ -242,6 +244,20 @@ From the repository root:
     python3 scripts/run-browser-tests.py --evidence .git/browser-verification
 
 Use a fresh evidence directory for each execution.
+
+## Continuous integration
+
+The [TaskMesh CI workflow](.github/workflows/ci.yml) runs on GitHub-hosted Linux runners for code pushes to main, pull requests targeting main and manual dispatches.
+
+| CI job | Verification |
+|---|---|
+| Java | Common, backend and worker Maven reactor tests, executable JARs and existing JaCoCo coverage baseline |
+| Frontend | Vitest coverage, existing coverage baseline, lint, browser TypeScript checks and production build |
+| Browser | Existing isolated Playwright regression harness with disposable PostgreSQL, Redis and packaged backend |
+| Containers | Backend, worker and frontend Dockerfile builds, non-root image checks and Trivy image vulnerability scans |
+| Security | npm audit and Trivy repository vulnerability and secret scans |
+
+The workflow uses generated disposable credentials, read-only repository permissions and fresh CI infrastructure. README and branding-only pushes do not rerun the workflow. Historical local acceptance and release-security evidence remains separate from current CI results. The CI badge reflects GitHub's actual workflow result; it is not a production-readiness certification.
 
 ## Application screenshots
 
