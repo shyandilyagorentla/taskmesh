@@ -4,6 +4,19 @@
 
 ![TaskMesh project cover](docs/branding/project-cover.svg)
 
+![Java 21](https://img.shields.io/badge/Java-21-ED8B00?style=flat-square)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-6DB33F?style=flat-square)
+![React](https://img.shields.io/badge/React-61DAFB?style=flat-square)
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square)
+![Apache Kafka](https://img.shields.io/badge/Apache%20Kafka-231F20?style=flat-square)
+![Redis](https://img.shields.io/badge/Redis-DC382D?style=flat-square)
+![Prometheus](https://img.shields.io/badge/Prometheus-E6522C?style=flat-square)
+![Grafana](https://img.shields.io/badge/Grafana-F46800?style=flat-square)
+![JUnit](https://img.shields.io/badge/JUnit-25A162?style=flat-square)
+![Playwright](https://img.shields.io/badge/Playwright-2EAD33?style=flat-square)
+
 TaskMesh is a Java-based distributed execution platform for scheduling,
 dispatching, executing and monitoring asynchronous workloads across
 independent worker instances.
