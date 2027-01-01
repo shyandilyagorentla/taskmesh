@@ -228,6 +228,50 @@ From the repository root:
 
 Use a fresh evidence directory for each execution.
 
+## Application screenshots
+
+Screenshots from the local TaskMesh environment.
+
+### Authentication and interface
+
+| Login page | Dark dashboard |
+| --- | --- |
+| ![Login page](docs/screenshots/login.png) | ![Dark dashboard](docs/screenshots/dashboard-dark.png) |
+
+| Light dashboard | Job management |
+| --- | --- |
+| ![Light dashboard](docs/screenshots/dashboard-light.png) | ![Job management](docs/screenshots/jobs.png) |
+
+### Scheduling and orchestration
+
+| Schedules | Executions |
+| --- | --- |
+| ![Schedules](docs/screenshots/schedules.png) | ![Executions](docs/screenshots/executions.png) |
+
+| Workflows | Running workflow |
+| --- | --- |
+| ![Workflows](docs/screenshots/workflows.png) | ![Running workflow](docs/screenshots/workflow-running.png) |
+
+### Distributed operations
+
+| Distributed workers | Dead letters |
+| --- | --- |
+| ![Distributed workers](docs/screenshots/workers.png) | ![Dead letters](docs/screenshots/dead-letters.png) |
+
+| Operational analytics | Audit logs |
+| --- | --- |
+| ![Operational analytics](docs/screenshots/analytics.png) | ![Audit logs](docs/screenshots/audit-logs.png) |
+
+### Grafana monitoring
+
+| Execution metrics | Worker metrics |
+| --- | --- |
+| ![Execution metrics](docs/screenshots/grafana-execution-metrics.png) | ![Worker metrics](docs/screenshots/grafana-worker-metrics.png) |
+
+| Runtime metrics | Heartbeat metrics |
+| --- | --- |
+| ![Runtime metrics](docs/screenshots/grafana-runtime-metrics.png) | ![Heartbeat metrics](docs/screenshots/grafana-heartbeat-metrics.png) |
+
 ## Technical documentation
 
 - [Final acceptance](docs/final-acceptance.md)
